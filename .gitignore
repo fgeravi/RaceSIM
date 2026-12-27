@@ -1,18 +1,14 @@
-# Python
 .venv/
 venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
-
-# macOS
 .DS_Store
+.env
 
-# Generated simulation data
 data/raw/
 data/processed/
 data/recordings/
 data/models/
 
-# Environment variables
-.env
+main_v*_backup.py

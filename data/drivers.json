@@ -1,0 +1,74 @@
+{
+  "5": {
+    "style": "aggressive",
+    "skill": 0.9,
+    "aggression": 0.35,
+    "inside_bias": 0.3
+  },
+  "9": {
+    "style": "defensive",
+    "skill": 0.97,
+    "aggression": 0.46,
+    "inside_bias": 0.43
+  },
+  "11": {
+    "style": "balanced",
+    "skill": 1.04,
+    "aggression": 0.57,
+    "inside_bias": 0.56
+  },
+  "12": {
+    "style": "cautious",
+    "skill": 0.94,
+    "aggression": 0.68,
+    "inside_bias": 0.69
+  },
+  "18": {
+    "style": "aggressive",
+    "skill": 1.01,
+    "aggression": 0.79,
+    "inside_bias": 0.82
+  },
+  "20": {
+    "style": "defensive",
+    "skill": 0.91,
+    "aggression": 0.35,
+    "inside_bias": 0.35
+  },
+  "22": {
+    "style": "balanced",
+    "skill": 0.98,
+    "aggression": 0.46,
+    "inside_bias": 0.48
+  },
+  "24": {
+    "style": "cautious",
+    "skill": 1.05,
+    "aggression": 0.57,
+    "inside_bias": 0.61
+  },
+  "31": {
+    "style": "aggressive",
+    "skill": 0.95,
+    "aggression": 0.68,
+    "inside_bias": 0.74
+  },
+  "42": {
+    "style": "defensive",
+    "skill": 1.02,
+    "aggression": 0.79,
+    "inside_bias": 0.87
+  },
+  "48": {
+    "style": "balanced",
+    "skill": 0.92,
+    "aggression": 0.35,
+    "inside_bias": 0.4
+  },
+  "88": {
+    "style": "cautious",
+    "skill": 0.99,
+    "aggression": 0.46,
+    "inside_bias": 0.53
+  }
+}

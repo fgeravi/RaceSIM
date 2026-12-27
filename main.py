@@ -1,188 +1,262 @@
-import pygame
-import random
-import math
+"""
+RaceVision V2.3.1
+
+Features:
+- Intelligent driver decisions
+- Persistent driver personalities
+- Smooth lane changes
+- Stock car graphics
+- Fuel and tire management
+- Pit stops
+- Controlled automatic crashes
+- Manual crash testing
+- Temporary stationary wrecks
+- Wreck avoidance
+- Emergency braking
+- Secondary collisions
+- Yellow flag cautions
+- Tactical racing advisor
+- Center-field RaceVision branding
+- CSV telemetry
+- Headless simulation
+
+The tactical observer reads simulator positions,
+not camera images.
+
+Automatic incidents are deliberately controlled
+to keep normal race completion rates high.
+"""
+
+import argparse
 import csv
+import json
+import math
+import random
 
-from pathlib import Path
 from dataclasses import dataclass
+from pathlib import Path
 
 
 # ============================================================
-# RACEVISION CONFIGURATION
+# CONFIGURATION
 # ============================================================
+
+TAU = math.tau
 
 WIDTH = 1280
 HEIGHT = 800
 FPS = 60
 
-CENTER_X = 490
-CENTER_Y = 390
+CX = 480
+CY = 390
 
-TRACK_A = 385
-TRACK_B = 238
+A = 375
+B = 235
 
-LANES = [-38, 0, 38]
-PIT_OFFSET = -112
+LANES = (
+    -38.0,
+    0.0,
+    38.0
+)
 
-TOTAL_LAPS = 6
+PIT_OFFSET = -105.0
 
-CAR_NUMBERS = [
+PIT_ENTRY = 0.35
+PIT_EXIT = 2.80
+
+DEFAULT_LAPS = 12
+
+
+# ============================================================
+# CRASH SETTINGS
+# ============================================================
+
+WRECK_SECONDS = 4.0
+
+WARNING_DISTANCE = 1.0
+
+COLLISION_PIXELS = 12.0
+
+CAUTION_SECONDS = 4.0
+
+
+# ============================================================
+# VEHICLES
+# ============================================================
+
+NUMBERS = (
     5, 9, 11, 12, 18, 20,
     22, 24, 31, 42, 48, 88
-]
+)
 
-CAR_COLORS = [
-    (246, 80, 73),
-    (82, 173, 250),
-    (253, 208, 73),
-    (163, 117, 253),
-    (70, 215, 155),
-    (255, 133, 65),
-    (225, 98, 179),
-    (93, 214, 226),
-    (239, 230, 206),
-    (124, 195, 76),
-    (251, 162, 193),
-    (188, 195, 205)
-]
+COLORS = (
+    (245, 84, 75),
+    (74, 167, 239),
+    (245, 202, 70),
+    (165, 119, 240),
+    (71, 214, 158),
+    (248, 134, 70),
+    (224, 99, 172),
+    (91, 208, 227),
+    (220, 219, 203),
+    (135, 200, 90),
+    (245, 157, 193),
+    (189, 198, 212)
+)
 
-BACKGROUND = (13, 19, 25)
+
+# ============================================================
+# COLORS
+# ============================================================
+
+BG = (12, 19, 26)
+
+TRACK = (55, 63, 71)
+
 GRASS = (20, 68, 51)
-TRACK_COLOR = (58, 66, 73)
 
-WHITE = (232, 238, 240)
-YELLOW = (252, 204, 79)
+WHITE = (231, 238, 243)
 
-PANEL = (23, 32, 41)
-MUTED = (151, 167, 177)
+YELLOW = (250, 207, 82)
 
-RED = (240, 80, 80)
-GREEN = (70, 215, 155)
+MUTED = (154, 172, 182)
 
-PIT_ENTRY = math.pi * 0.16
-PIT_BOX = math.pi * 0.50
-PIT_EXIT = math.pi * 0.85
+RED = (250, 94, 94)
+
+PANEL = (22, 31, 41)
 
 
 # ============================================================
 # HELPER FUNCTIONS
 # ============================================================
 
-def clamp(value, minimum, maximum):
+def clamp(x, lo, hi):
 
-    return max(
-        minimum,
-        min(maximum, value)
+    return max(lo, min(hi, x))
+
+
+def ease(x):
+
+    x = clamp(x, 0.0, 1.0)
+
+    return x * x * (3 - 2 * x)
+
+
+def pos(theta, offset=0.0):
+
+    return (
+        CX + (A + offset) * math.cos(theta),
+        CY + (B + offset) * math.sin(theta)
     )
 
 
-def smoothstep(value):
-
-    value = clamp(value, 0, 1)
-
-    return value * value * (3 - 2 * value)
-
-
-def track_position(theta, offset=0):
-
-    x = CENTER_X + (
-        TRACK_A + offset
-    ) * math.cos(theta)
-
-    y = CENTER_Y + (
-        TRACK_B + offset
-    ) * math.sin(theta)
-
-    return x, y
-
-
-def track_points(
+def curve(
     offset,
-    start=0,
-    end=math.tau,
-    steps=180
+    start=0.0,
+    end=TAU,
+    count=200
 ):
 
-    points = []
-
-    for i in range(steps + 1):
-
-        theta = (
-            start
-            + (end - start) * i / steps
+    return [
+        pos(
+            start + (end - start) * i / count,
+            offset
         )
-
-        points.append(
-            track_position(theta, offset)
-        )
-
-    return points
+        for i in range(count + 1)
+    ]
 
 
-def draw_text(
-    screen,
-    font,
-    text,
-    x,
-    y,
-    color=WHITE
-):
+def front_gap(a, b):
 
-    rendered = font.render(
-        str(text),
-        True,
-        color
+    return (
+        b.theta - a.theta
+    ) % TAU
+
+
+def signed_gap(a, b):
+
+    return (
+        b.theta
+        - a.theta
+        + math.pi
+    ) % TAU - math.pi
+
+
+# ============================================================
+# PERSISTENT DRIVER PROFILES
+# ============================================================
+
+def load_profiles():
+
+    path = Path("data/drivers.json")
+
+    path.parent.mkdir(
+        parents=True,
+        exist_ok=True
     )
 
-    screen.blit(
-        rendered,
-        (x, y)
-    )
+    if path.exists():
 
-
-def draw_bar(
-    screen,
-    x,
-    y,
-    width,
-    percentage,
-    color
-):
-
-    pygame.draw.rect(
-        screen,
-        (57, 67, 76),
-        (x, y, width, 9),
-        border_radius=4
-    )
-
-    fill = int(
-        width * clamp(
-            percentage / 100,
-            0,
-            1
-        )
-    )
-
-    if fill > 0:
-
-        pygame.draw.rect(
-            screen,
-            color,
-            (x, y, fill, 9),
-            border_radius=4
+        saved = json.loads(
+            path.read_text(encoding="utf-8")
         )
 
+        required = (
+            "style",
+            "skill",
+            "aggression",
+            "inside_bias"
+        )
 
-def condition_color(value):
+        valid = all(
+            str(number) in saved
+            and all(
+                key in saved[str(number)]
+                for key in required
+            )
+            for number in NUMBERS
+        )
 
-    if value > 60:
-        return GREEN
+        if valid:
+            return saved
 
-    if value > 30:
-        return YELLOW
+    styles = (
+        "aggressive",
+        "defensive",
+        "balanced",
+        "cautious"
+    )
 
-    return RED
+    saved = {}
+
+    for i, number in enumerate(NUMBERS):
+
+        saved[str(number)] = {
+
+            "style": styles[i % 4],
+
+            "skill": round(
+                0.90 + (i * 7 % 17) / 100,
+                2
+            ),
+
+            "aggression": round(
+                0.35 + (i * 11 % 55) / 100,
+                2
+            ),
+
+            "inside_bias": round(
+                0.30 + (i * 13 % 60) / 100,
+                2
+            )
+        }
+
+    path.write_text(
+        json.dumps(saved, indent=2) + "\n",
+        encoding="utf-8"
+    )
+
+    return saved
 
 
 # ============================================================
@@ -194,263 +268,289 @@ class Car:
 
     number: int
     color: tuple
-    theta: float
 
-    personality: str
+    progress: float
+    lane: int
+
+    style: str
     skill: float
     aggression: float
+    inside_bias: float
 
-    lane: int
     fuel: float
 
     tires: float = 100.0
-
-    laps: int = 0
     speed: float = 0.0
 
-    action: str = "START"
+    offset: float = 0.0
+
+    lane_from: float = 0.0
+    lane_to: float = 0.0
+
+    lane_t: float = 1.0
+    lane_duration: float = 1.0
+
+    lateral_speed: float = 0.0
+
+    action: str = "GRID"
 
     pit_state: str = "track"
     pit_timer: float = 0.0
     pit_stops: int = 0
 
-    lane_cooldown: float = 0.0
-    decision_cooldown: float = 0.0
+    pit_box: float = 1.3
+    pit_origin: float = -38.0
 
-    # ========================================================
-    # SMOOTH LANE CHANGE VARIABLES
-    # ========================================================
+    cooldown: float = 0.0
+    decision_timer: float = 0.0
 
-    visual_lane: float = 0.0
-
-    lane_start: float = 0.0
-    lane_target: float = 0.0
-
-    lane_progress: float = 1.0
-    lane_duration: float = 1.0
-
-    lateral_velocity: float = 0.0
-
-    # ========================================================
-    # RACE RESULTS
-    # ========================================================
-
+    retired: bool = False
     finished: bool = False
+
     finish_position: int = 0
 
+    wreck_visible: bool = False
+    wreck_clear_time: float = 0.0
+
+    crashed_at: float = -1.0
+    crash_reason: str = ""
+
     # --------------------------------------------------------
-    # PIT / TRACK OFFSET
+    # TRACK POSITION
     # --------------------------------------------------------
 
-    def get_offset(self):
+    @property
+    def theta(self):
+
+        return self.progress % TAU
+
+    @property
+    def laps(self):
+
+        return max(
+            0,
+            int(
+                (self.progress + 1e-8) / TAU
+            )
+        )
+
+    # --------------------------------------------------------
+    # LANE CHANGE STATUS
+    # --------------------------------------------------------
+
+    def changing(self):
+
+        return self.lane_t < 1.0
+
+    # --------------------------------------------------------
+    # PHYSICAL OFFSET
+    # --------------------------------------------------------
+
+    def visual_offset(self):
+
+        # Retired vehicles stay where they crashed.
+
+        if self.retired:
+            return self.offset
+
+        t = self.theta
 
         if self.pit_state == "entry":
 
-            progress = (
-                self.theta - PIT_ENTRY
-            ) / 0.20
-
-            blend = smoothstep(progress)
-
-            return (
-                LANES[0] * (1 - blend)
-                + PIT_OFFSET * blend
+            blend = ease(
+                (t - PIT_ENTRY) / 0.34
             )
 
-        if self.pit_state == "servicing":
+            return (
+                self.pit_origin
+                + (
+                    PIT_OFFSET - self.pit_origin
+                ) * blend
+            )
+
+        if self.pit_state == "service":
 
             return PIT_OFFSET
 
         if self.pit_state == "exit":
 
-            progress = (
-                self.theta
-                - (PIT_EXIT - 0.18)
-            ) / 0.18
-
-            blend = smoothstep(progress)
-
-            return (
-                PIT_OFFSET * (1 - blend)
-                + LANES[0] * blend
+            blend = ease(
+                (
+                    t - (PIT_EXIT - 0.35)
+                ) / 0.35
             )
 
-        return self.visual_lane
+            return (
+                PIT_OFFSET
+                + (
+                    LANES[0] - PIT_OFFSET
+                ) * blend
+            )
+
+        return self.offset
 
     # --------------------------------------------------------
-    # VEHICLE POSITION
+    # SCREEN POSITION
     # --------------------------------------------------------
 
-    def get_position(self):
+    def xy(self):
 
-        return track_position(
+        return pos(
             self.theta,
-            self.get_offset()
+            self.visual_offset()
         )
-
-    # --------------------------------------------------------
-    # RACE PROGRESS
-    # --------------------------------------------------------
-
-    def race_progress(self):
-
-        if self.finished:
-
-            return TOTAL_LAPS
-
-        return (
-            self.laps
-            + self.theta / math.tau
-        )
-
-    # --------------------------------------------------------
-    # PIT STATUS
-    # --------------------------------------------------------
-
-    def is_pitting(self):
-
-        return self.pit_state != "track"
 
     # --------------------------------------------------------
     # BEGIN LANE CHANGE
     # --------------------------------------------------------
 
-    def begin_lane_change(self, new_lane):
+    def change_lane(
+        self,
+        lane,
+        emergency=False
+    ):
 
-        if new_lane == self.lane:
+        # Prevent invalid lane indices.
+
+        if not 0 <= lane < len(LANES):
+            return False
+
+        if lane == self.lane:
+            return False
+
+        if self.changing():
+            return False
+
+        self.lane_from = self.offset
+
+        self.lane_to = LANES[lane]
+
+        self.lane_t = 0.0
+
+        if emergency:
+
+            self.lane_duration = 0.85
+
+        else:
+
+            self.lane_duration = clamp(
+                1.7 - 0.65 * self.aggression,
+                0.9,
+                1.6
+            )
+
+        self.lane = lane
+
+        self.cooldown = (
+            self.lane_duration
+            + (
+                0.4 if emergency else 1.3
+            )
+        )
+
+        return True
+
+    # --------------------------------------------------------
+    # UPDATE STEERING
+    # --------------------------------------------------------
+
+    def steer(self, dt):
+
+        if not self.changing():
+
+            self.lateral_speed = 0.0
             return
 
-        self.lane_start = self.visual_lane
-        self.lane_target = LANES[new_lane]
+        before = self.offset
 
-        self.lane = new_lane
-
-        self.lane_progress = 0.0
-
-        # Aggressive drivers make faster transitions.
-
-        base_duration = (
-            1.55 - self.aggression * 0.55
+        self.lane_t = min(
+            1.0,
+            self.lane_t
+            + dt / self.lane_duration
         )
 
-        if self.personality == "CAUTIOUS":
-
-            base_duration += 0.25
-
-        elif self.personality == "AGGRESSIVE":
-
-            base_duration -= 0.15
-
-        self.lane_duration = clamp(
-            base_duration,
-            0.75,
-            1.8
+        self.offset = (
+            self.lane_from
+            + (
+                self.lane_to - self.lane_from
+            ) * ease(self.lane_t)
         )
 
-        self.lane_cooldown = (
-            self.lane_duration + 1.2
-        )
-
-    # --------------------------------------------------------
-    # UPDATE SMOOTH STEERING
-    # --------------------------------------------------------
-
-    def update_steering(self, dt):
-
-        previous_offset = self.visual_lane
-
-        if self.lane_progress < 1.0:
-
-            self.lane_progress = min(
-                1.0,
-                self.lane_progress
-                + dt / self.lane_duration
-            )
-
-            interpolation = smoothstep(
-                self.lane_progress
-            )
-
-            self.visual_lane = (
-                self.lane_start
-                + (
-                    self.lane_target
-                    - self.lane_start
-                ) * interpolation
-            )
-
-        else:
-
-            self.visual_lane = LANES[self.lane]
-
-        if dt > 0:
-
-            self.lateral_velocity = (
-                self.visual_lane
-                - previous_offset
-            ) / dt
-
-        else:
-
-            self.lateral_velocity = 0.0
-
-    # --------------------------------------------------------
-    # IS CURRENTLY CHANGING LANES
-    # --------------------------------------------------------
-
-    def changing_lanes(self):
-
-        return self.lane_progress < 1.0
+        self.lateral_speed = (
+            self.offset - before
+        ) / dt
 
 
 # ============================================================
-# RACING SIMULATOR
+# RACE SIMULATOR
 # ============================================================
 
 class RaceSimulator:
 
-    def __init__(self):
+    def __init__(
+        self,
+        laps=DEFAULT_LAPS,
+        record=True,
+        auto_incidents=True
+    ):
 
-        self.race_number = 0
+        self.lap_limit = laps
 
-        self.sim_time = 0.0
-        self.time_scale = 1
+        self.record = record
 
-        self.paused = False
-        self.complete = False
+        self.auto_incidents = auto_incidents
 
-        self.transition_timer = 0.0
-        self.record_timer = 0.0
+        # Continue numbering from existing race files.
 
-        self.cars = []
-        self.results = []
+        ids = [
+            int(path.stem[5:])
 
-        self.selected_car = 24
+            for path in Path("data/raw").glob(
+                "race_*.csv"
+            )
 
-        self.events = []
+            if path.stem[5:].isdigit()
+        ]
+
+        self.race_number = max(
+            ids,
+            default=0
+        )
+
+        self.driver_profiles = load_profiles()
 
         self.telemetry_file = None
         self.telemetry_writer = None
 
+        self.selected = 24
+
         self.start_new_race()
 
     # --------------------------------------------------------
-    # EVENT LOGGING
+    # EVENT LOG
     # --------------------------------------------------------
 
     def log(self, message):
 
-        entry = (
-            f"{self.sim_time:05.1f}s  "
-            f"{message}"
-        )
-
         self.events.insert(
             0,
-            entry
+            f"{self.time:05.1f}s {message}"
         )
 
         self.events = self.events[:7]
+
+    # --------------------------------------------------------
+    # CLOSE TELEMETRY
+    # --------------------------------------------------------
+
+    def close(self):
+
+        if self.telemetry_file:
+
+            self.telemetry_file.close()
+
+        self.telemetry_file = None
+        self.telemetry_writer = None
 
     # --------------------------------------------------------
     # START NEW RACE
@@ -458,235 +558,745 @@ class RaceSimulator:
 
     def start_new_race(self):
 
-        if self.telemetry_file:
-
-            self.telemetry_file.close()
+        self.close()
 
         self.race_number += 1
 
-        self.sim_time = 0.0
+        self.time = 0.0
         self.record_timer = 0.0
 
+        self.caution_timer = 0.0
+        self.transition = 0.0
+
         self.complete = False
-        self.transition_timer = 0.0
 
-        self.cars = []
-        self.results = []
         self.events = []
+        self.results = []
+        self.cars = []
 
-        personalities = [
-            "AGGRESSIVE",
-            "DEFENSIVE",
-            "BALANCED",
-            "CAUTIOUS"
-        ]
+        # ====================================================
+        # CONTROLLED AUTOMATIC CRASHES
+        # ====================================================
 
-        for i, number in enumerate(CAR_NUMBERS):
+        self.auto_crashes = 0
 
-            assigned_lane = i % 3
+        if self.auto_incidents:
 
-            # Start behind the start/finish line.
+            # 75% of races have one scheduled crash.
+            # 25% have two scheduled crash opportunities.
 
-            starting_theta = -i * 0.105
+            self.auto_budget = random.choice(
+                (1, 1, 1, 2)
+            )
 
-            car = Car(
-                number=number,
-                color=CAR_COLORS[i],
-                theta=starting_theta,
-                personality=personalities[i % 4],
-                skill=random.uniform(
-                    0.91,
-                    1.09
-                ),
-                aggression=random.uniform(
-                    0.35,
-                    0.95
-                ),
-                lane=assigned_lane,
-                fuel=random.uniform(
-                    62,
-                    87
+        else:
+
+            self.auto_budget = 0
+
+        self.incident_laps = []
+
+        if self.auto_budget:
+
+            self.incident_laps.append(
+                min(
+                    2.5,
+                    max(
+                        0.3,
+                        self.lap_limit * 0.38
+                    )
                 )
             )
 
-            car.visual_lane = LANES[assigned_lane]
+        if self.auto_budget == 2:
 
-            car.lane_start = car.visual_lane
-            car.lane_target = car.visual_lane
+            self.incident_laps.append(
+                min(
+                    7.2,
+                    max(
+                        0.7,
+                        self.lap_limit * 0.77
+                    )
+                )
+            )
+
+        self.incident_index = 0
+
+        # ====================================================
+        # CREATE VEHICLES
+        # ====================================================
+
+        for i, number in enumerate(NUMBERS):
+
+            profile = self.driver_profiles[
+                str(number)
+            ]
+
+            lane = i % 3
+
+            car = Car(
+
+                number=number,
+
+                color=COLORS[i],
+
+                progress=-i * 0.13,
+
+                lane=lane,
+
+                style=profile["style"],
+
+                skill=profile["skill"],
+
+                aggression=profile["aggression"],
+
+                inside_bias=profile["inside_bias"],
+
+                fuel=random.uniform(
+                    72,
+                    92
+                )
+            )
+
+            car.offset = LANES[lane]
+
+            car.lane_from = LANES[lane]
+            car.lane_to = LANES[lane]
+
+            car.pit_box = 1.10 + 0.06 * i
 
             self.cars.append(car)
 
         # ====================================================
-        # TELEMETRY FILE
+        # CREATE TELEMETRY
         # ====================================================
 
-        directory = Path("data/raw")
+        if self.record:
 
-        directory.mkdir(
-            parents=True,
-            exist_ok=True
-        )
+            folder = Path("data/raw")
 
-        filename = directory / (
-            f"race_{self.race_number:03d}.csv"
-        )
+            folder.mkdir(
+                parents=True,
+                exist_ok=True
+            )
 
-        self.telemetry_file = open(
-            filename,
-            "w",
-            newline="",
-            encoding="utf-8"
-        )
+            filename = folder / (
+                f"race_{self.race_number:03d}.csv"
+            )
 
-        self.telemetry_writer = csv.writer(
-            self.telemetry_file
-        )
+            self.telemetry_file = filename.open(
+                "w",
+                newline="",
+                encoding="utf-8"
+            )
 
-        self.telemetry_writer.writerow([
-            "race",
-            "time",
-            "car_number",
-            "lap",
-            "theta",
-            "x",
-            "y",
-            "lane",
-            "visual_lane",
-            "changing_lanes",
-            "speed",
-            "fuel",
-            "tires",
-            "pit_state",
-            "action",
-            "personality"
-        ])
+            self.telemetry_writer = csv.writer(
+                self.telemetry_file
+            )
+
+            self.telemetry_writer.writerow([
+                "race",
+                "time",
+                "car",
+                "lap",
+                "theta",
+                "x",
+                "y",
+                "lane",
+                "offset",
+                "lateral_speed",
+                "speed",
+                "fuel",
+                "tires",
+                "pit_state",
+                "action",
+                "retired",
+                "wreck_visible",
+                "crash_reason",
+                "incident_source"
+            ])
 
         self.log(
             f"RACE {self.race_number} GREEN FLAG"
         )
 
-    # --------------------------------------------------------
-    # DETECT VEHICLE AHEAD
-    # --------------------------------------------------------
+    # ========================================================
+    # ACTIVE WRECKS
+    # ========================================================
 
-    def car_ahead(self, target, lane):
+    def wrecks(self):
 
-        nearest = None
-        smallest_gap = 1.0
+        return [
+            car
+            for car in self.cars
+            if car.retired and car.wreck_visible
+        ]
 
-        for other in self.cars:
+    # ========================================================
+    # CHECK LANE SAFETY
+    # ========================================================
 
-            if other is target:
-                continue
+    def lane_clear(
+        self,
+        car,
+        lane,
+        ahead=0.22,
+        behind=0.16
+    ):
 
-            if other.is_pitting():
-                continue
+        # FIX: Reject invalid lanes first.
 
-            if other.finished:
-                continue
+        if not 0 <= lane < len(LANES):
+            return False
 
-            # Consider both destination and physical lane.
-
-            lane_distance = abs(
-                other.visual_lane - LANES[lane]
-            )
-
-            if lane_distance > 22:
-                continue
-
-            gap = (
-                other.theta - target.theta
-            ) % math.tau
-
-            if 0.001 < gap < smallest_gap:
-
-                smallest_gap = gap
-                nearest = other
-
-        return nearest, smallest_gap
-
-    # --------------------------------------------------------
-    # LANE SAFETY
-    # --------------------------------------------------------
-
-    def lane_clear(self, car, lane):
-
-        target_offset = LANES[lane]
+        target = LANES[lane]
 
         for other in self.cars:
 
             if other is car:
                 continue
 
-            if other.is_pitting():
-                continue
-
             if other.finished:
                 continue
 
-            # Check cars physically occupying
-            # or moving toward the destination lane.
-
-            physically_near = (
-                abs(
-                    other.visual_lane - target_offset
-                ) < 25
-            )
-
-            moving_into_lane = (
-                other.changing_lanes()
-                and abs(
-                    other.lane_target - target_offset
-                ) < 1
-            )
-
-            if not (
-                physically_near
-                or moving_into_lane
+            if (
+                other.retired
+                and not other.wreck_visible
             ):
                 continue
 
-            angular_distance = (
-                (
-                    other.theta
-                    - car.theta
-                    + math.pi
-                ) % math.tau
-                - math.pi
+            if (
+                not other.retired
+                and other.pit_state != "track"
+            ):
+                continue
+
+            physically_near = (
+                abs(
+                    other.visual_offset() - target
+                ) < 23
             )
 
-            if abs(angular_distance) < 0.105:
+            moving_into_lane = (
+                not other.retired
+                and other.changing()
+                and abs(
+                    other.lane_to - target
+                ) < 2
+            )
 
-                return False
+            if physically_near or moving_into_lane:
+
+                gap = signed_gap(
+                    car,
+                    other
+                )
+
+                if -behind < gap < ahead:
+
+                    return False
 
         return True
 
-    # --------------------------------------------------------
-    # HANDLE PIT ENTRY
-    # --------------------------------------------------------
+    # ========================================================
+    # FIND NEAREST CAR AHEAD
+    # ========================================================
 
-    def should_enter_pit(self, car):
+    def ahead(self, car):
 
-        needs_pit = (
-            car.fuel < 28
-            or car.tires < 42
+        choices = []
+
+        for other in self.cars:
+
+            if other is car:
+                continue
+
+            if other.retired or other.finished:
+                continue
+
+            if other.pit_state != "track":
+                continue
+
+            if (
+                abs(
+                    other.visual_offset()
+                    - car.visual_offset()
+                ) >= 23
+            ):
+                continue
+
+            gap = front_gap(
+                car,
+                other
+            )
+
+            if 0.001 < gap < 0.45:
+
+                choices.append(
+                    (gap, other)
+                )
+
+        if choices:
+
+            return min(
+                choices,
+                key=lambda pair: pair[0]
+            )
+
+        return float("inf"), None
+
+    # ========================================================
+    # WRECK DETECTION
+    # ========================================================
+
+    def hazard(
+        self,
+        car,
+        radius=WARNING_DISTANCE,
+        path_only=True
+    ):
+
+        candidates = []
+
+        for wreck in self.wrecks():
+
+            if wreck is car:
+                continue
+
+            gap = front_gap(
+                car,
+                wreck
+            )
+
+            if not 0 < gap < radius:
+                continue
+
+            if path_only:
+
+                distance = min(
+
+                    abs(
+                        wreck.offset - car.offset
+                    ),
+
+                    abs(
+                        wreck.offset
+                        - LANES[car.lane]
+                    )
+                )
+
+                if distance > 28:
+                    continue
+
+            candidates.append(
+                (gap, wreck)
+            )
+
+        if candidates:
+
+            return min(
+                candidates,
+                key=lambda pair: pair[0]
+            )
+
+        return float("inf"), None
+
+    # ========================================================
+    # CRASH SYSTEM
+    # ========================================================
+
+    def crash(
+        self,
+        car,
+        reason,
+        other=None,
+        automatic=False
+    ):
+
+        for victim in (car, other):
+
+            if victim is None:
+                continue
+
+            if victim.retired or victim.finished:
+                continue
+
+            # Maximum two automatic retirements.
+
+            if automatic:
+
+                if self.auto_crashes >= 2:
+                    break
+
+                self.auto_crashes += 1
+
+            # Freeze the physical position BEFORE
+            # changing retirement state.
+
+            victim.offset = (
+                victim.visual_offset()
+            )
+
+            victim.retired = True
+            victim.wreck_visible = True
+
+            victim.crashed_at = self.time
+
+            victim.wreck_clear_time = (
+                self.time + WRECK_SECONDS
+            )
+
+            victim.speed = 0.0
+            victim.lateral_speed = 0.0
+
+            victim.lane_t = 1.0
+
+            victim.action = "CRASH / DNF"
+
+            victim.crash_reason = reason
+
+            self.log(
+                f"CRASH #{victim.number}: {reason}"
+            )
+
+            self.caution_timer = max(
+                self.caution_timer,
+                CAUTION_SECONDS
+            )
+
+    # ========================================================
+    # SCHEDULE AUTOMATIC INCIDENTS
+    # ========================================================
+
+    def spawn_auto_incident(self):
+
+        if (
+            self.incident_index
+            >= len(self.incident_laps)
+        ):
+            return
+
+        if self.auto_crashes >= 2:
+            return
+
+        leader = max(
+            (
+                car.progress
+                for car in self.cars
+                if not car.retired
+            ),
+            default=0
+        ) / TAU
+
+        threshold = self.incident_laps[
+            self.incident_index
+        ]
+
+        if leader < threshold:
+            return
+
+        # Do not schedule another crash while
+        # an existing wreck remains on track.
+
+        if self.wrecks():
+            return
+
+        candidates = [
+            car
+            for car in self.cars
+            if (
+                not car.retired
+                and not car.finished
+                and car.pit_state == "track"
+            )
+        ]
+
+        if not candidates:
+            return
+
+        # Select from the front half of the field.
+
+        candidates.sort(
+            key=lambda car: car.progress,
+            reverse=True
         )
 
-        if not needs_pit:
-            return False
-
-        # Car enters the pit lane when it
-        # reaches the pit-entry section.
-
-        return (
-            PIT_ENTRY - 0.06
-            <= car.theta
-            <= PIT_ENTRY + 0.02
+        pool_size = max(
+            2,
+            len(candidates) // 2
         )
 
-    # --------------------------------------------------------
-    # UPDATE PIT OPERATIONS
-    # --------------------------------------------------------
+        chosen = random.choice(
+            candidates[:pool_size]
+        )
+
+        self.crash(
+            chosen,
+            "SCHEDULED DRIVER SPIN",
+            automatic=True
+        )
+
+        self.incident_index += 1
+
+    # ========================================================
+    # WRECK CLEANUP
+    # ========================================================
+
+    def clear_wrecks(self):
+
+        for wreck in self.wrecks():
+
+            if self.time >= wreck.wreck_clear_time:
+
+                wreck.wreck_visible = False
+
+                self.log(
+                    f"#{wreck.number} CLEARED"
+                )
+
+    # ========================================================
+    # WRECK AVOIDANCE
+    # ========================================================
+
+    def avoid_wreck(self, car):
+
+        gap, wreck = self.hazard(car)
+
+        if wreck is None:
+
+            return float("inf")
+
+        # ====================================================
+        # SEARCH FOR AN ESCAPE LANE
+        # ====================================================
+
+        if (
+            not car.changing()
+            and gap < 0.82
+        ):
+
+            candidates = []
+
+            for lane in (
+                car.lane - 1,
+                car.lane + 1
+            ):
+
+                # ============================================
+                # CRITICAL BUG FIX
+                # ============================================
+
+                # Check the lane index BEFORE using
+                # LANES[lane]. This prevents IndexError
+                # when a car is already in the innermost
+                # or outermost lane.
+
+                if not 0 <= lane < len(LANES):
+                    continue
+
+                clear = self.lane_clear(
+                    car,
+                    lane,
+                    ahead=0.24,
+                    behind=0.20
+                )
+
+                separated = (
+                    abs(
+                        LANES[lane] - wreck.offset
+                    ) > 29
+                )
+
+                if clear and separated:
+
+                    candidates.append(lane)
+
+            if candidates:
+
+                best = max(
+                    candidates,
+                    key=lambda lane: abs(
+                        LANES[lane] - wreck.offset
+                    )
+                )
+
+                changed = car.change_lane(
+                    best,
+                    emergency=True
+                )
+
+                if changed:
+
+                    car.action = (
+                        f"AVOID WRECK #{wreck.number}"
+                    )
+
+                    self.log(
+                        f"#{car.number} "
+                        f"EVADES #{wreck.number}"
+                    )
+
+        # ====================================================
+        # EMERGENCY BRAKING
+        # ====================================================
+
+        blocked = (
+
+            abs(
+                wreck.offset - car.offset
+            ) < 28
+
+            or (
+
+                car.changing()
+
+                and abs(
+                    wreck.offset - car.lane_to
+                ) < 28
+
+            )
+        )
+
+        if blocked:
+
+            return clamp(
+                0.48 * (gap - 0.075),
+                0.0,
+                0.20
+            )
+
+        return float("inf")
+
+    # ========================================================
+    # DRIVER DECISION ENGINE
+    # ========================================================
+
+    def choose_action(self, car):
+
+        if self.caution_timer > 0:
+            return
+
+        if car.changing():
+            return
+
+        if car.cooldown > 0:
+            return
+
+        # Prioritize wreck avoidance.
+
+        _, wreck = self.hazard(car)
+
+        if wreck is not None:
+            return
+
+        gap, lead = self.ahead(car)
+
+        # ====================================================
+        # OPEN TRACK
+        # ====================================================
+
+        if lead is None or gap > 0.27:
+
+            car.action = "CRUISE"
+
+            if car.lane > 0:
+
+                inside = car.lane - 1
+
+                if (
+                    self.lane_clear(car, inside)
+                    and random.random() < 0.12
+                ):
+
+                    if car.change_lane(inside):
+
+                        car.action = "RETURN INSIDE"
+
+            return
+
+        # ====================================================
+        # FOLLOWING TRAFFIC
+        # ====================================================
+
+        car.action = "FOLLOW"
+
+        advantage = (
+            0.32 * car.skill
+            - lead.speed
+        )
+
+        willingness = clamp(
+
+            0.20
+
+            + car.aggression * 0.40
+
+            + advantage * 2.0
+
+            + (car.tires - 50) * 0.002,
+
+            0.05,
+
+            0.85
+        )
+
+        if car.fuel < 18 or car.tires < 35:
+
+            willingness *= 0.35
+
+        if random.random() > willingness:
+            return
+
+        # ====================================================
+        # FIND AVAILABLE PASSING LANES
+        # ====================================================
+
+        choices = [
+            lane
+
+            for lane in (
+                car.lane - 1,
+                car.lane + 1
+            )
+
+            if self.lane_clear(
+                car,
+                lane
+            )
+        ]
+
+        if not choices:
+            return
+
+        if len(choices) == 1:
+
+            target = choices[0]
+
+        else:
+
+            if random.random() < car.inside_bias:
+
+                target = min(choices)
+
+            else:
+
+                target = max(choices)
+
+        previous = car.lane
+
+        if car.change_lane(target):
+
+            car.action = (
+                "INSIDE PASS"
+                if target < previous
+                else "OUTSIDE PASS"
+            )
+
+        # Ordinary passing does not cause a DNF.
+        # Controlled incidents are handled separately.
+
+    # ========================================================
+    # PIT OPERATIONS
+    # ========================================================
 
     def update_pit(self, car, dt):
 
@@ -694,447 +1304,524 @@ class RaceSimulator:
         # PIT SERVICE
         # ====================================================
 
-        if car.pit_state == "servicing":
+        if car.pit_state == "service":
 
-            car.speed = 0
-
-            car.pit_timer -= dt
+            car.speed = 0.0
 
             car.action = "PIT SERVICE"
 
+            car.pit_timer -= dt
+
             if car.pit_timer <= 0:
 
-                car.fuel = 100
-                car.tires = 100
+                car.fuel = 100.0
+                car.tires = 100.0
 
-                car.pit_state = "exit"
                 car.pit_stops += 1
 
+                car.pit_state = "exit"
+
                 self.log(
-                    f"#{car.number} "
-                    f"FRESH TIRES + FULL TANK"
+                    f"#{car.number} SERVICE COMPLETE"
                 )
 
             return
 
         # ====================================================
-        # PIT ENTRY
+        # PIT ENTRY / EXIT
         # ====================================================
+
+        car.speed = 0.14
+
+        car.progress += car.speed * dt
 
         if car.pit_state == "entry":
 
             car.action = "PIT ENTRY"
 
-            car.speed = 0.155
+            if car.theta >= car.pit_box:
 
-            car.theta += car.speed * dt
-
-            if car.theta >= PIT_BOX:
-
-                car.theta = PIT_BOX
-                car.speed = 0
-
-                car.pit_state = "servicing"
-
-                car.pit_timer = random.uniform(
-                    3.0,
-                    5.0
+                car.progress = (
+                    math.floor(
+                        car.progress / TAU
+                    ) * TAU
+                    + car.pit_box
                 )
 
-                car.action = "PIT SERVICE"
+                car.pit_state = "service"
 
-            return
+                car.pit_timer = random.uniform(
+                    3,
+                    5
+                )
 
-        # ====================================================
-        # PIT EXIT
-        # ====================================================
+                car.speed = 0.0
 
-        if car.pit_state == "exit":
+        elif car.pit_state == "exit":
 
             car.action = "PIT EXIT"
 
-            car.speed = 0.155
-
-            car.theta += car.speed * dt
-
             if car.theta >= PIT_EXIT:
-
-                car.theta = PIT_EXIT
 
                 car.pit_state = "track"
 
                 car.lane = 0
 
-                car.visual_lane = LANES[0]
-                car.lane_start = LANES[0]
-                car.lane_target = LANES[0]
+                car.offset = LANES[0]
 
-                car.lane_progress = 1.0
-                car.lateral_velocity = 0.0
+                car.lane_from = LANES[0]
+                car.lane_to = LANES[0]
 
-                car.lane_cooldown = 2.5
+                car.lane_t = 1.0
+                car.lateral_speed = 0.0
 
-                car.action = "REJOIN"
+                car.cooldown = 2.0
 
                 self.log(
-                    f"#{car.number} REJOINS TRACK"
+                    f"#{car.number} REJOINS"
                 )
 
-            return
-
-    # --------------------------------------------------------
-    # CAR DECISION SYSTEM
-    # --------------------------------------------------------
+    # ========================================================
+    # UPDATE INDIVIDUAL CAR
+    # ========================================================
 
     def update_car(self, car, dt):
 
-        if car.finished:
+        if car.retired or car.finished:
             return
 
-        car.lane_cooldown = max(
-            0,
-            car.lane_cooldown - dt
+        car.cooldown = max(
+            0.0,
+            car.cooldown - dt
         )
 
-        car.decision_cooldown = max(
-            0,
-            car.decision_cooldown - dt
-        )
+        car.decision_timer -= dt
+
+        previous_progress = car.progress
 
         # ====================================================
-        # SMOOTH STEERING UPDATE
-        # ====================================================
-
-        if car.pit_state == "track":
-
-            car.update_steering(dt)
-
-        # ====================================================
-        # PIT STRATEGY
-        # ====================================================
-
-        if (
-            car.pit_state == "track"
-            and self.should_enter_pit(car)
-        ):
-
-            car.pit_state = "entry"
-
-            car.lane = 0
-
-            car.lane_progress = 1.0
-            car.lateral_velocity = 0.0
-
-            car.action = "PIT ENTRY"
-
-            self.log(
-                f"#{car.number} ENTERS PIT LANE"
-            )
-
-        # ====================================================
-        # PIT OPERATIONS
+        # PIT LANE
         # ====================================================
 
         if car.pit_state != "track":
 
-            self.update_pit(
-                car,
-                dt
-            )
-
-        # ====================================================
-        # NORMAL RACING
-        # ====================================================
+            self.update_pit(car, dt)
 
         else:
 
-            # Tire condition affects speed.
+            # =================================================
+            # STEERING
+            # ====================================================
 
-            tire_factor = (
-                0.75
-                + 0.25 * (
-                    car.tires / 100
-                )
+            car.steer(dt)
+
+            # =================================================
+            # HAZARD AWARENESS
+            # ====================================================
+
+            safe_speed = self.avoid_wreck(
+                car
             )
 
-            # Low fuel affects speed.
+            # =================================================
+            # NORMAL DRIVER DECISIONS
+            # ====================================================
 
-            fuel_factor = 1.0
+            if car.decision_timer <= 0:
 
-            if car.fuel < 8:
+                self.choose_action(car)
 
-                fuel_factor = 0.82
+                car.decision_timer = 0.7
 
-            # Base vehicle performance.
+            # =================================================
+            # TIRE CONDITION
+            # ====================================================
 
-            desired_speed = (
-                0.325
+            tire_factor = (
+                0.77
+                + 0.23 * car.tires / 100
+            )
+
+            # =================================================
+            # FUEL CONDITION
+            # ====================================================
+
+            fuel_factor = (
+                0.70
+                if car.fuel < 6
+                else 1.0
+            )
+
+            # =================================================
+            # TARGET SPEED
+            # ====================================================
+
+            target = (
+                0.34
                 * car.skill
                 * tire_factor
                 * fuel_factor
-                + 0.009 * car.aggression
-            )
-
-            car.speed = desired_speed
-
-            # =================================================
-            # DETECT TRAFFIC
-            # =================================================
-
-            ahead, gap = self.car_ahead(
-                car,
-                car.lane
             )
 
             # =================================================
-            # FOLLOWING / OVERTAKING
-            # =================================================
+            # FOLLOWING DISTANCE
+            # ====================================================
+
+            gap, lead = self.ahead(car)
 
             if (
-                ahead is not None
-                and gap < 0.18
+                lead is not None
+                and gap < 0.19
             ):
 
-                following_speed = ahead.speed
+                target = min(
 
-                if gap < 0.075:
+                    target,
 
-                    following_speed *= 0.93
+                    max(
 
-                else:
+                        0.0,
 
-                    following_speed *= 1.01
-
-                car.speed = min(
-                    car.speed,
-                    following_speed
-                )
-
-                if not car.changing_lanes():
-
-                    car.action = "FOLLOW"
-
-                # Decide whether to attempt a pass.
-
-                can_decide = (
-                    car.lane_cooldown <= 0
-                    and car.decision_cooldown <= 0
-                    and not car.changing_lanes()
-                )
-
-                if can_decide:
-
-                    chance = (
-                        car.aggression
-                        * car.tires / 100
+                        lead.speed
+                        + 1.4 * (gap - 0.075)
                     )
-
-                    if random.random() < chance:
-
-                        # Only change one lane at a time.
-
-                        alternatives = []
-
-                        if car.lane > 0:
-
-                            alternatives.append(
-                                car.lane - 1
-                            )
-
-                        if car.lane < 2:
-
-                            alternatives.append(
-                                car.lane + 1
-                            )
-
-                        available = [
-                            lane
-                            for lane in alternatives
-                            if self.lane_clear(
-                                car,
-                                lane
-                            )
-                        ]
-
-                        if available:
-
-                            # Prefer the inside lane,
-                            # unless another lane is necessary.
-
-                            new_lane = min(available)
-
-                            old_lane = car.lane
-
-                            car.begin_lane_change(
-                                new_lane
-                            )
-
-                            if new_lane < old_lane:
-
-                                car.action = "INSIDE PASS"
-
-                            else:
-
-                                car.action = "OUTSIDE PASS"
-
-                            self.log(
-                                f"#{car.number} "
-                                f"{car.action}"
-                            )
-
-                    car.decision_cooldown = 0.75
-
-            # =================================================
-            # NORMAL LANE SELECTION
-            # =================================================
-
-            else:
-
-                if not car.changing_lanes():
-
-                    car.action = "CRUISE"
-
-                can_decide = (
-                    car.lane_cooldown <= 0
-                    and car.decision_cooldown <= 0
-                    and not car.changing_lanes()
                 )
 
-                if can_decide:
+            # =================================================
+            # CAUTION SPEED
+            # ====================================================
 
-                    if car.lane > 0:
+            if self.caution_timer > 0:
 
-                        inside_lane = car.lane - 1
+                target = min(
+                    target,
+                    0.17
+                )
 
-                        if (
-                            self.lane_clear(
-                                car,
-                                inside_lane
-                            )
-                            and random.random() < 0.08
-                        ):
+            # =================================================
+            # WRECK AVOIDANCE SPEED
+            # ====================================================
 
-                            car.begin_lane_change(
-                                inside_lane
-                            )
+            target = min(
+                target,
+                safe_speed
+            )
 
-                            car.action = "MOVE INSIDE"
+            # =================================================
+            # ACCELERATION / BRAKING
+            # ====================================================
 
-                    car.decision_cooldown = 1.0
+            car.speed = max(
+
+                0.0,
+
+                car.speed + clamp(
+
+                    target - car.speed,
+
+                    -1.0 * dt,
+
+                    0.35 * dt
+                )
+            )
 
             # =================================================
             # ADVANCE VEHICLE
-            # =================================================
+            # ====================================================
 
-            car.theta += car.speed * dt
+            car.progress += (
+                car.speed * dt
+            )
 
             # =================================================
             # FUEL CONSUMPTION
-            # =================================================
+            # ====================================================
 
             car.fuel = max(
-                0,
+
+                0.0,
+
                 car.fuel
-                - car.speed * dt * 3.0
+                - 2.9 * car.speed * dt
             )
 
             # =================================================
             # TIRE DEGRADATION
-            # =================================================
+            # ====================================================
 
             car.tires = max(
-                0,
+
+                0.0,
+
                 car.tires
-                - car.speed * dt * 2.25
+                - 2.0 * car.speed * dt
             )
 
-        # ====================================================
-        # LAP COUNTER
-        # ====================================================
+            # =================================================
+            # FUEL-SAVING MODE
+            # ====================================================
 
-        if car.theta >= math.tau:
+            if car.fuel <= 0:
 
-            car.theta -= math.tau
-
-            car.laps += 1
-
-            if car.laps >= TOTAL_LAPS:
-
-                car.finished = True
-
-                car.action = "FINISHED"
-
-                car.finish_position = (
-                    len(self.results) + 1
+                car.speed = min(
+                    car.speed,
+                    0.045
                 )
 
-                self.results.append(car)
+                car.action = "FUEL SAVE"
 
-                self.log(
-                    f"P{car.finish_position} "
-                    f"#{car.number} FINISHED"
+            # =================================================
+            # PIT STRATEGY
+            # ====================================================
+
+            needs_pit = (
+                car.fuel < 33
+                or car.tires < 44
+            )
+
+            if needs_pit:
+
+                threshold = (
+
+                    math.floor(
+                        (
+                            previous_progress
+                            - PIT_ENTRY
+                        ) / TAU
+                    ) + 1
+
+                ) * TAU + PIT_ENTRY
+
+                if (
+                    previous_progress
+                    < threshold
+                    <= car.progress
+                ):
+
+                    car.pit_origin = car.offset
+
+                    car.pit_state = "entry"
+
+                    car.lane_t = 1.0
+
+                    car.action = "PIT ENTRY"
+
+                    self.log(
+                        f"#{car.number} ENTERS PITS"
+                    )
+
+        # ====================================================
+        # FINISH LINE
+        # ====================================================
+
+        if (
+            car.progress
+            >= self.lap_limit * TAU
+        ):
+
+            car.progress = (
+                self.lap_limit * TAU
+            )
+
+            car.finished = True
+
+            car.finish_position = (
+                len(self.results) + 1
+            )
+
+            self.results.append(car)
+
+            car.action = "FINISHED"
+
+            self.log(
+                f"P{car.finish_position} "
+                f"#{car.number} FINISHED"
+            )
+
+    # ========================================================
+    # COLLISION DETECTION
+    # ========================================================
+
+    def check_collisions(self):
+
+        # Ordinary car-to-car contact does not
+        # cause DNFs in this version.
+        #
+        # Secondary collisions with wrecks are
+        # possible, but automatic DNFs are capped.
+
+        if self.auto_crashes >= 2:
+            return
+
+        active = [
+            car
+            for car in self.cars
+            if (
+                not car.retired
+                and not car.finished
+                and car.pit_state == "track"
+            )
+        ]
+
+        for car in active:
+
+            for wreck in self.wrecks():
+
+                angle_gap = abs(
+                    signed_gap(
+                        car,
+                        wreck
+                    )
                 )
 
-    # --------------------------------------------------------
-    # RECORD TELEMETRY
-    # --------------------------------------------------------
+                distance = math.dist(
+                    car.xy(),
+                    wreck.xy()
+                )
+
+                if (
+                    angle_gap < 0.10
+                    and distance < COLLISION_PIXELS
+                ):
+
+                    self.crash(
+
+                        car,
+
+                        f"HIT WRECK #{wreck.number}",
+
+                        automatic=True
+                    )
+
+                    break
+
+    # ========================================================
+    # TELEMETRY RECORDING
+    # ========================================================
 
     def record_telemetry(self):
 
+        if self.telemetry_writer is None:
+            return
+
         for car in self.cars:
 
-            x, y = car.get_position()
+            x, y = car.xy()
+
+            if (
+                car.crash_reason
+                == "SCHEDULED DRIVER SPIN"
+            ):
+
+                source = "scheduled"
+
+            elif (
+                car.crash_reason
+                == "MANUAL INCIDENT"
+            ):
+
+                source = "manual"
+
+            elif car.crash_reason.startswith(
+                "HIT WRECK"
+            ):
+
+                source = "secondary"
+
+            else:
+
+                source = "none"
 
             self.telemetry_writer.writerow([
+
                 self.race_number,
-                round(self.sim_time, 2),
+
+                round(self.time, 2),
+
                 car.number,
+
                 car.laps,
+
                 round(car.theta, 5),
+
                 round(x, 2),
+
                 round(y, 2),
+
                 car.lane,
-                round(car.visual_lane, 2),
-                int(car.changing_lanes()),
+
+                round(
+                    car.visual_offset(),
+                    2
+                ),
+
+                round(
+                    car.lateral_speed,
+                    2
+                ),
+
                 round(car.speed, 4),
+
                 round(car.fuel, 2),
+
                 round(car.tires, 2),
+
                 car.pit_state,
+
                 car.action,
-                car.personality
+
+                int(car.retired),
+
+                int(car.wreck_visible),
+
+                car.crash_reason,
+
+                source
             ])
 
-    # --------------------------------------------------------
-    # UPDATE ENTIRE SIMULATION
-    # --------------------------------------------------------
+    # ========================================================
+    # UPDATE SIMULATION
+    # ========================================================
 
     def update(self, dt):
 
-        if self.paused:
-            return
-
-        dt *= self.time_scale
-
         if self.complete:
 
-            self.transition_timer -= dt
+            self.transition -= dt
 
-            if self.transition_timer <= 0:
+            if self.transition <= 0:
 
                 self.start_new_race()
 
             return
 
-        steps = max(
-            1,
-            math.ceil(dt / 0.03)
-        )
+        remaining = dt
 
-        for _ in range(steps):
+        while remaining > 1e-9:
 
-            step = dt / steps
+            step = min(
+                0.02,
+                remaining
+            )
 
-            self.sim_time += step
+            remaining -= step
+
+            self.time += step
+
+            self.caution_timer = max(
+                0.0,
+                self.caution_timer - step
+            )
+
+            # Remove wrecks after cleanup time.
+
+            self.clear_wrecks()
+
+            # Generate controlled incidents.
+
+            self.spawn_auto_incident()
+
+            # Update all racing cars.
 
             for car in self.cars:
 
@@ -1143,620 +1830,196 @@ class RaceSimulator:
                     step
                 )
 
-        self.record_timer += dt
+            # Check secondary collisions only.
 
-        if self.record_timer >= 0.2:
+            self.check_collisions()
 
-            self.record_timer %= 0.2
+            # Record telemetry every 0.2 seconds.
 
-            self.record_telemetry()
+            self.record_timer += step
 
-        if len(self.results) == len(self.cars):
+            if self.record_timer >= 0.2:
 
-            self.complete = True
+                self.record_timer -= 0.2
 
-            self.transition_timer = 7
+                self.record_telemetry()
 
-            winner = self.results[0]
+            # =================================================
+            # RACE COMPLETION
+            # ====================================================
 
-            self.log(
-                f"RACE COMPLETE - "
-                f"WINNER #{winner.number}"
+            race_over = all(
+
+                car.finished or car.retired
+
+                for car in self.cars
             )
 
-            self.telemetry_file.flush()
+            if race_over:
 
+                self.complete = True
 
-# ============================================================
-# TRACK RENDERING
-# ============================================================
+                self.transition = 6.0
 
-def draw_track(screen, small_font):
+                self.log(
+                    "RACE COMPLETE"
+                )
 
-    # ========================================================
-    # MAIN RACING SURFACE
-    # ========================================================
+                if self.telemetry_file:
 
-    pygame.draw.ellipse(
-        screen,
-        TRACK_COLOR,
-        (
-            CENTER_X - TRACK_A - 67,
-            CENTER_Y - TRACK_B - 67,
-            2 * (TRACK_A + 67),
-            2 * (TRACK_B + 67)
-        )
-    )
+                    self.telemetry_file.flush()
+
+                break
 
     # ========================================================
-    # INFIELD
+    # RACEVISION TACTICAL ADVISOR
     # ========================================================
 
-    pygame.draw.ellipse(
-        screen,
-        GRASS,
-        (
-            CENTER_X - TRACK_A + 67,
-            CENTER_Y - TRACK_B + 67,
-            2 * (TRACK_A - 67),
-            2 * (TRACK_B - 67)
-        )
-    )
+    def recommendation(self, car):
 
-    # ========================================================
-    # TRACK BOUNDARIES
-    # ========================================================
+        if car.retired:
 
-    for offset in [-67, 67]:
+            return (
+                "DNF",
+                "Selected car is out of the race"
+            )
 
-        pygame.draw.lines(
-            screen,
-            WHITE,
-            True,
-            track_points(offset)[:-1],
-            3
-        )
+        if car.finished:
 
-    # ========================================================
-    # LANE DIVIDERS
-    # ========================================================
+            return (
+                "FINISHED",
+                "Race complete"
+            )
 
-    for offset in [-20, 20]:
+        if car.pit_state != "track":
 
-        pygame.draw.lines(
-            screen,
-            (114, 124, 129),
-            True,
-            track_points(offset)[:-1],
-            1
-        )
+            return (
+                "PIT LANE",
+                "Observe pit speed"
+            )
 
-    # ========================================================
-    # PIT LANE
-    # ========================================================
+        # ====================================================
+        # WRECK AWARENESS
+        # ====================================================
 
-    pit_points = track_points(
-        PIT_OFFSET,
-        PIT_ENTRY,
-        PIT_EXIT
-    )
+        gap, wreck = self.hazard(car)
 
-    pygame.draw.lines(
-        screen,
-        (97, 106, 112),
-        False,
-        pit_points,
-        31
-    )
+        if wreck is not None:
 
-    pygame.draw.lines(
-        screen,
-        YELLOW,
-        False,
-        pit_points,
-        2
-    )
+            if car.changing():
 
-    # ========================================================
-    # PIT ENTRY CONNECTION
-    # ========================================================
+                return (
+                    "EVASIVE MOVE",
+                    f"Avoiding wreck #{wreck.number}"
+                )
 
-    pygame.draw.line(
-        screen,
-        WHITE,
-        track_position(
-            PIT_ENTRY,
-            -43
-        ),
-        track_position(
-            PIT_ENTRY,
-            PIT_OFFSET
-        ),
-        22
-    )
+            for lane in (
+                car.lane - 1,
+                car.lane + 1
+            ):
 
-    # ========================================================
-    # PIT EXIT CONNECTION
-    # ========================================================
+                # FIX: Validate before indexing.
 
-    pygame.draw.line(
-        screen,
-        WHITE,
-        track_position(
-            PIT_EXIT,
-            -43
-        ),
-        track_position(
-            PIT_EXIT,
-            PIT_OFFSET
-        ),
-        22
-    )
+                if not 0 <= lane < len(LANES):
+                    continue
 
-    # ========================================================
-    # PIT BOX
-    # ========================================================
+                clear = self.lane_clear(
+                    car,
+                    lane
+                )
 
-    bx, by = track_position(
-        PIT_BOX,
-        PIT_OFFSET
-    )
+                separated = (
+                    abs(
+                        LANES[lane] - wreck.offset
+                    ) > 29
+                )
 
-    pygame.draw.rect(
-        screen,
-        YELLOW,
-        (
-            bx - 24,
-            by - 18,
-            48,
-            36
-        ),
-        2
-    )
+                if clear and separated:
 
-    draw_text(
-        screen,
-        small_font,
-        "PIT BOX",
-        bx - 29,
-        by - 48,
-        YELLOW
-    )
+                    direction = (
+                        "INSIDE"
+                        if lane < car.lane
+                        else "OUTSIDE"
+                    )
 
-    # ========================================================
-    # START / FINISH LINE
-    # ========================================================
+                    return (
+                        f"AVOID {direction}",
+                        f"Wreck #{wreck.number} ahead"
+                    )
 
-    x0, y0 = track_position(
-        0,
-        -65
-    )
+            return (
+                "BRAKE / HOLD",
+                f"Wreck #{wreck.number}; lanes blocked"
+            )
 
-    x1, y1 = track_position(
-        0,
-        65
-    )
+        # ====================================================
+        # NORMAL TRAFFIC ANALYSIS
+        # ====================================================
 
-    pygame.draw.line(
-        screen,
-        WHITE,
-        (x0, y0),
-        (x1, y1),
-        8
-    )
+        gap, lead = self.ahead(car)
 
-    # ========================================================
-    # INFIELD BRANDING
-    # ========================================================
+        if (
+            lead is not None
+            and gap < 0.17
+        ):
 
-    branding_font = pygame.font.SysFont(
-        "arial",
-        34,
-        bold=True
-    )
+            # Car ahead moving outward.
 
-    draw_text(
-        screen,
-        branding_font,
-        "RACEVISION",
-        CENTER_X - 120,
-        CENTER_Y - 30,
-        (65, 119, 94)
-    )
+            if (
+                lead.lateral_speed > 9
+                and car.lane > 0
+                and self.lane_clear(
+                    car,
+                    car.lane - 1
+                )
+            ):
 
-    draw_text(
-        screen,
-        small_font,
-        "AI RACING SIMULATION",
-        CENTER_X - 90,
-        CENTER_Y + 15,
-        (87, 143, 113)
-    )
+                return (
+                    "MOVE INSIDE",
+                    f"#{lead.number} moving outward"
+                )
 
+            # Car ahead moving inward.
 
-# ============================================================
-# CAR RENDERING
-# ============================================================
+            if (
+                lead.lateral_speed < -9
+                and car.lane < 2
+                and self.lane_clear(
+                    car,
+                    car.lane + 1
+                )
+            ):
 
-def draw_car(
-    screen,
-    car,
-    font,
-    selected=False
-):
+                return (
+                    "MOVE OUTSIDE",
+                    f"#{lead.number} moving inward"
+                )
 
-    x, y = car.get_position()
+            if gap < 0.085:
 
-    offset = car.get_offset()
+                return (
+                    "BRAKE / HOLD",
+                    f"#{lead.number} close ahead"
+                )
 
-    # ========================================================
-    # CALCULATE VEHICLE HEADING
-    # ========================================================
-
-    dx = (
-        -(TRACK_A + offset)
-        * math.sin(car.theta)
-    )
-
-    dy = (
-        (TRACK_B + offset)
-        * math.cos(car.theta)
-    )
-
-    # Add lateral motion to the heading.
-    # This makes cars visibly steer into lane changes.
-
-    if (
-        car.pit_state == "track"
-        and car.changing_lanes()
-    ):
-
-        dx += (
-            math.cos(car.theta)
-            * car.lateral_velocity
-        )
-
-        dy += (
-            math.sin(car.theta)
-            * car.lateral_velocity
-        )
-
-    angle = math.atan2(
-        dy,
-        dx
-    )
-
-    forward = pygame.Vector2(
-        math.cos(angle),
-        math.sin(angle)
-    )
-
-    sideways = pygame.Vector2(
-        -forward.y,
-        forward.x
-    )
-
-    center = pygame.Vector2(
-        x,
-        y
-    )
-
-    # ========================================================
-    # LOCAL VEHICLE COORDINATES
-    # ========================================================
-
-    def point(longitudinal, lateral):
-
-        position = (
-            center
-            + forward * longitudinal
-            + sideways * lateral
-        )
+            return (
+                "FOLLOW",
+                f"#{lead.number} ahead"
+            )
 
         return (
-            int(position.x),
-            int(position.y)
-        )
-
-    # ========================================================
-    # VEHICLE SHADOW
-    # ========================================================
-
-    shadow = [
-        point(17, -7),
-        point(17, 7),
-        point(-17, 7),
-        point(-17, -7)
-    ]
-
-    shifted_shadow = [
-        (px + 2, py + 3)
-        for px, py in shadow
-    ]
-
-    pygame.draw.polygon(
-        screen,
-        (8, 12, 15),
-        shifted_shadow
-    )
-
-    # ========================================================
-    # FOUR TIRES
-    # ========================================================
-
-    tire_positions = [
-        (9, -9),
-        (9, 9),
-        (-10, -9),
-        (-10, 9)
-    ]
-
-    for longitudinal, lateral in tire_positions:
-
-        tire = [
-            point(
-                longitudinal + 4,
-                lateral - 2.5
-            ),
-            point(
-                longitudinal + 4,
-                lateral + 2.5
-            ),
-            point(
-                longitudinal - 4,
-                lateral + 2.5
-            ),
-            point(
-                longitudinal - 4,
-                lateral - 2.5
-            )
-        ]
-
-        pygame.draw.polygon(
-            screen,
-            (7, 9, 12),
-            tire
-        )
-
-    # ========================================================
-    # STOCK CAR BODY
-    # ========================================================
-
-    body = [
-        point(17, 0),
-        point(15, -5),
-        point(10, -7),
-        point(3, -8),
-        point(-10, -8),
-        point(-16, -6),
-        point(-17, 0),
-        point(-16, 6),
-        point(-10, 8),
-        point(3, 8),
-        point(10, 7),
-        point(15, 5)
-    ]
-
-    pygame.draw.polygon(
-        screen,
-        car.color,
-        body
-    )
-
-    pygame.draw.polygon(
-        screen,
-        (12, 17, 22),
-        body,
-        2
-    )
-
-    # ========================================================
-    # FRONT HOOD
-    # ========================================================
-
-    hood = [
-        point(14, -4),
-        point(14, 4),
-        point(7, 5),
-        point(7, -5)
-    ]
-
-    pygame.draw.polygon(
-        screen,
-        car.color,
-        hood
-    )
-
-    pygame.draw.line(
-        screen,
-        (225, 225, 225),
-        point(7, -5),
-        point(7, 5),
-        1
-    )
-
-    # ========================================================
-    # WINDSHIELD
-    # ========================================================
-
-    windshield = [
-        point(5, -5),
-        point(5, 5),
-        point(1, 5),
-        point(1, -5)
-    ]
-
-    pygame.draw.polygon(
-        screen,
-        (51, 90, 112),
-        windshield
-    )
-
-    # ========================================================
-    # SIDE WINDOWS
-    # ========================================================
-
-    left_window = [
-        point(0, -6),
-        point(-7, -6),
-        point(-5, -3),
-        point(0, -3)
-    ]
-
-    right_window = [
-        point(0, 6),
-        point(-7, 6),
-        point(-5, 3),
-        point(0, 3)
-    ]
-
-    pygame.draw.polygon(
-        screen,
-        (39, 72, 91),
-        left_window
-    )
-
-    pygame.draw.polygon(
-        screen,
-        (39, 72, 91),
-        right_window
-    )
-
-    # ========================================================
-    # REAR WINDOW
-    # ========================================================
-
-    rear_window = [
-        point(-8, -5),
-        point(-8, 5),
-        point(-12, 4),
-        point(-12, -4)
-    ]
-
-    pygame.draw.polygon(
-        screen,
-        (38, 69, 88),
-        rear_window
-    )
-
-    # ========================================================
-    # REAR SPOILER
-    # ========================================================
-
-    pygame.draw.line(
-        screen,
-        (17, 20, 25),
-        point(-16, -8),
-        point(-16, 8),
-        3
-    )
-
-    # ========================================================
-    # FRONT SPLITTER
-    # ========================================================
-
-    pygame.draw.line(
-        screen,
-        (15, 18, 22),
-        point(16, -4),
-        point(16, 4),
-        2
-    )
-
-    # ========================================================
-    # VEHICLE NUMBER
-    # ========================================================
-
-    number_label = font.render(
-        str(car.number),
-        True,
-        WHITE
-    )
-
-    number_background = pygame.Rect(
-        0,
-        0,
-        number_label.get_width() + 3,
-        number_label.get_height() + 1
-    )
-
-    number_background.center = (
-        int(x),
-        int(y)
-    )
-
-    pygame.draw.rect(
-        screen,
-        (14, 18, 24),
-        number_background,
-        border_radius=2
-    )
-
-    screen.blit(
-        number_label,
-        number_label.get_rect(
-            center=(
-                int(x),
-                int(y)
-            )
-        )
-    )
-
-    # ========================================================
-    # SELECTED VEHICLE
-    # ========================================================
-
-    if selected:
-
-        pygame.draw.circle(
-            screen,
-            YELLOW,
-            (
-                int(x),
-                int(y)
-            ),
-            26,
-            2
-        )
-
-        # Direction indicator
-
-        front_point = point(
-            29,
-            0
-        )
-
-        pygame.draw.line(
-            screen,
-            YELLOW,
-            point(20, 0),
-            front_point,
-            2
-        )
-
-    # ========================================================
-    # PIT SERVICE HIGHLIGHT
-    # ========================================================
-
-    if car.pit_state == "servicing":
-
-        pygame.draw.circle(
-            screen,
-            YELLOW,
-            (
-                int(x),
-                int(y)
-            ),
-            30,
-            2
+            "HOLD LINE",
+            "No immediate threat"
         )
 
 
 # ============================================================
-# MAIN APPLICATION
+# GRAPHICAL APPLICATION
 # ============================================================
 
-def main():
+def run_graphical(sim):
+
+    import pygame
 
     pygame.init()
 
@@ -1765,23 +2028,17 @@ def main():
     )
 
     pygame.display.set_caption(
-        "RaceVision | Racing Simulator V1.2"
+        "RaceVision V2.3.1 | Stable Racing"
     )
 
     clock = pygame.time.Clock()
 
     font = pygame.font.SysFont(
         "arial",
-        17,
-        bold=True
+        15
     )
 
     small = pygame.font.SysFont(
-        "arial",
-        14
-    )
-
-    tiny = pygame.font.SysFont(
         "arial",
         12,
         bold=True
@@ -1789,26 +2046,277 @@ def main():
 
     big = pygame.font.SysFont(
         "arial",
-        28,
+        26,
         bold=True
     )
 
-    simulator = RaceSimulator()
+    brand = pygame.font.SysFont(
+        "arial",
+        37,
+        bold=True
+    )
 
-    running = True
+    paused = False
+    timescale = 1
+
+    # ========================================================
+    # TEXT
+    # ========================================================
+
+    def text(
+        value,
+        x,
+        y,
+        color=WHITE,
+        use_font=None
+    ):
+
+        rendered = (
+            use_font or font
+        ).render(
+            str(value),
+            True,
+            color
+        )
+
+        screen.blit(
+            rendered,
+            (int(x), int(y))
+        )
+
+    # ========================================================
+    # DRAW CAR
+    # ========================================================
+
+    def draw_car(car):
+
+        if (
+            car.retired
+            and not car.wreck_visible
+        ):
+            return
+
+        x, y = car.xy()
+
+        theta = car.theta
+
+        offset = car.visual_offset()
+
+        # ====================================================
+        # VEHICLE HEADING
+        # ========================================================
+
+        dx = (
+            -(A + offset)
+            * math.sin(theta)
+            + car.lateral_speed
+            * math.cos(theta)
+        )
+
+        dy = (
+            (B + offset)
+            * math.cos(theta)
+            + car.lateral_speed
+            * math.sin(theta)
+        )
+
+        norm = max(
+            1,
+            math.hypot(dx, dy)
+        )
+
+        fx = dx / norm
+        fy = dy / norm
+
+        sx = -fy
+        sy = fx
+
+        # ====================================================
+        # LOCAL COORDINATES
+        # ========================================================
+
+        def point(front, side):
+
+            return (
+                round(
+                    x
+                    + front * fx
+                    + side * sx
+                ),
+
+                round(
+                    y
+                    + front * fy
+                    + side * sy
+                )
+            )
+
+        # ====================================================
+        # FOUR TIRES
+        # ========================================================
+
+        for front in (-9, 9):
+
+            for side in (-9, 9):
+
+                pygame.draw.circle(
+                    screen,
+                    (7, 9, 12),
+                    point(front, side),
+                    4
+                )
+
+        # ====================================================
+        # BODY
+        # ========================================================
+
+        body = [
+            point(16, 0),
+            point(13, -6),
+            point(4, -8),
+            point(-12, -8),
+            point(-16, -5),
+            point(-16, 5),
+            point(-12, 8),
+            point(4, 8),
+            point(13, 6)
+        ]
+
+        pygame.draw.polygon(
+            screen,
+            car.color,
+            body
+        )
+
+        pygame.draw.polygon(
+            screen,
+            (10, 14, 20),
+            body,
+            2
+        )
+
+        # ====================================================
+        # WINDSHIELD
+        # ========================================================
+
+        windshield = [
+            point(5, -5),
+            point(5, 5),
+            point(0, 5),
+            point(0, -5)
+        ]
+
+        pygame.draw.polygon(
+            screen,
+            (40, 76, 94),
+            windshield
+        )
+
+        # ====================================================
+        # SPOILER
+        # ========================================================
+
+        pygame.draw.line(
+            screen,
+            (19, 25, 31),
+            point(-14, -8),
+            point(-14, 8),
+            2
+        )
+
+        # ====================================================
+        # CAR NUMBER
+        # ========================================================
+
+        label = small.render(
+            str(car.number),
+            True,
+            WHITE
+        )
+
+        rect = label.get_rect(
+            center=(
+                round(x),
+                round(y)
+            )
+        )
+
+        pygame.draw.rect(
+            screen,
+            (16, 23, 31),
+            rect.inflate(4, 2)
+        )
+
+        screen.blit(
+            label,
+            rect
+        )
+
+        # ====================================================
+        # SELECTED VEHICLE
+        # ========================================================
+
+        if car.number == sim.selected:
+
+            pygame.draw.circle(
+                screen,
+                YELLOW,
+                (
+                    round(x),
+                    round(y)
+                ),
+                26,
+                2
+            )
+
+        # ====================================================
+        # CRASHED VEHICLE
+        # ========================================================
+
+        if car.retired:
+
+            pygame.draw.line(
+                screen,
+                RED,
+                point(-12, -11),
+                point(12, 11),
+                3
+            )
+
+            pygame.draw.line(
+                screen,
+                RED,
+                point(12, -11),
+                point(-12, 11),
+                3
+            )
+
+            text(
+                "WRECK",
+                x - 20,
+                y - 35,
+                RED,
+                small
+            )
+
+    # ========================================================
+    # MAIN LOOP
+    # ========================================================
 
     try:
+
+        running = True
 
         while running:
 
             dt = min(
                 clock.tick(FPS) / 1000,
-                0.08
+                0.075
             )
 
             # =================================================
-            # USER INPUT
-            # =================================================
+            # INPUT
+            # ========================================================
 
             for event in pygame.event.get():
 
@@ -1824,432 +2332,546 @@ def main():
 
                     elif event.key == pygame.K_SPACE:
 
-                        simulator.paused = (
-                            not simulator.paused
-                        )
+                        paused = not paused
 
                     elif event.key == pygame.K_n:
 
-                        simulator.start_new_race()
+                        sim.start_new_race()
 
-                    elif event.key == pygame.K_1:
+                    elif event.key in (
+                        pygame.K_1,
+                        pygame.K_2,
+                        pygame.K_4
+                    ):
 
-                        simulator.time_scale = 1
+                        timescale = {
+                            pygame.K_1: 1,
+                            pygame.K_2: 2,
+                            pygame.K_4: 4
+                        }[event.key]
 
-                    elif event.key == pygame.K_2:
+                    # =========================================
+                    # MANUAL CRASH
+                    # =========================================
 
-                        simulator.time_scale = 2
+                    elif event.key == pygame.K_c:
 
-                    elif event.key == pygame.K_4:
+                        selected = next(
+                            car
+                            for car in sim.cars
+                            if car.number == sim.selected
+                        )
 
-                        simulator.time_scale = 4
+                        if (
+                            not selected.retired
+                            and not selected.finished
+                            and selected.pit_state == "track"
+                        ):
 
-                elif event.type == pygame.MOUSEBUTTONDOWN:
-
-                    if event.button == 1:
-
-                        mx, my = event.pos
-
-                        if mx < 940:
-
-                            closest = min(
-                                simulator.cars,
-                                key=lambda car: math.dist(
-                                    car.get_position(),
-                                    (mx, my)
-                                )
+                            sim.crash(
+                                selected,
+                                "MANUAL INCIDENT"
                             )
 
-                            distance = math.dist(
-                                closest.get_position(),
-                                (mx, my)
+                # =============================================
+                # SELECT VEHICLE
+                # =============================================
+
+                elif (
+                    event.type
+                    == pygame.MOUSEBUTTONDOWN
+                    and event.button == 1
+                    and event.pos[0] < 940
+                ):
+
+                    visible = [
+                        car
+                        for car in sim.cars
+                        if (
+                            not car.retired
+                            or car.wreck_visible
+                        )
+                    ]
+
+                    if visible:
+
+                        closest = min(
+                            visible,
+                            key=lambda car: math.dist(
+                                car.xy(),
+                                event.pos
                             )
+                        )
 
-                            if distance < 35:
+                        if (
+                            math.dist(
+                                closest.xy(),
+                                event.pos
+                            ) < 35
+                        ):
 
-                                simulator.selected_car = (
-                                    closest.number
-                                )
+                            sim.selected = closest.number
 
             # =================================================
-            # UPDATE SIMULATION
+            # UPDATE
+            # ========================================================
+
+            if not paused:
+
+                sim.update(
+                    dt * timescale
+                )
+
             # =================================================
+            # TRACK BACKGROUND
+            # ========================================================
 
-            simulator.update(dt)
+            screen.fill(BG)
 
-            screen.fill(BACKGROUND)
-
-            draw_track(
+            pygame.draw.ellipse(
                 screen,
-                small
+                TRACK,
+                (
+                    CX - A - 67,
+                    CY - B - 67,
+                    2 * (A + 67),
+                    2 * (B + 67)
+                )
+            )
+
+            pygame.draw.ellipse(
+                screen,
+                GRASS,
+                (
+                    CX - A + 67,
+                    CY - B + 67,
+                    2 * (A - 67),
+                    2 * (B - 67)
+                )
+            )
+
+            # =================================================
+            # TRACK BOUNDARIES
+            # ========================================================
+
+            for offset in (-67, 67):
+
+                pygame.draw.lines(
+                    screen,
+                    WHITE,
+                    True,
+                    curve(offset)[:-1],
+                    3
+                )
+
+            # =================================================
+            # LANE DIVIDERS
+            # ========================================================
+
+            for offset in (-20, 20):
+
+                pygame.draw.lines(
+                    screen,
+                    (116, 126, 134),
+                    True,
+                    curve(offset)[:-1],
+                    1
+                )
+
+            # =================================================
+            # PIT LANE
+            # ========================================================
+
+            pygame.draw.lines(
+                screen,
+                (94, 102, 111),
+                False,
+                curve(
+                    PIT_OFFSET,
+                    PIT_ENTRY,
+                    PIT_EXIT
+                ),
+                30
+            )
+
+            pygame.draw.lines(
+                screen,
+                YELLOW,
+                False,
+                curve(
+                    PIT_OFFSET,
+                    PIT_ENTRY,
+                    PIT_EXIT
+                ),
+                2
+            )
+
+            # =================================================
+            # PIT ENTRY / EXIT
+            # ========================================================
+
+            for angle in (
+                PIT_ENTRY,
+                PIT_EXIT
+            ):
+
+                pygame.draw.line(
+                    screen,
+                    WHITE,
+                    pos(angle, -40),
+                    pos(angle, PIT_OFFSET),
+                    7
+                )
+
+            # =================================================
+            # START / FINISH
+            # ========================================================
+
+            pygame.draw.line(
+                screen,
+                WHITE,
+                pos(0, -65),
+                pos(0, 65),
+                7
+            )
+
+            # =================================================
+            # CENTER-FIELD BRANDING
+            # ========================================================
+
+            title = brand.render(
+                "RACEVISION",
+                True,
+                (75, 137, 105)
+            )
+
+            screen.blit(
+                title,
+                title.get_rect(
+                    center=(
+                        CX,
+                        CY - 25
+                    )
+                )
+            )
+
+            subtitle = font.render(
+                "AI RACING SIMULATION",
+                True,
+                (89, 157, 119)
+            )
+
+            screen.blit(
+                subtitle,
+                subtitle.get_rect(
+                    center=(
+                        CX,
+                        CY + 15
+                    )
+                )
             )
 
             # =================================================
             # DRAW VEHICLES
-            # =================================================
+            # ========================================================
 
-            for car in simulator.cars:
+            for car in sim.cars:
 
-                draw_car(
-                    screen,
-                    car,
-                    tiny,
-                    car.number == simulator.selected_car
-                )
+                draw_car(car)
 
             # =================================================
             # HEADER
-            # =================================================
+            # ========================================================
 
-            draw_text(
-                screen,
-                big,
+            text(
                 "RACEVISION",
                 24,
-                20
+                20,
+                WHITE,
+                big
             )
 
-            draw_text(
-                screen,
-                font,
-                f"RACE {simulator.race_number:03d}",
-                25,
-                61,
+            text(
+                f"RACE {sim.race_number:03d}"
+                f"  |  {sim.lap_limit} LAPS",
+                24,
+                60,
                 YELLOW
             )
 
-            draw_text(
-                screen,
-                small,
-                f"TIME: {simulator.sim_time:.1f}s",
-                25,
-                87,
+            if paused:
+
+                status = "PAUSED"
+
+            elif sim.caution_timer > 0:
+
+                status = "CAUTION"
+
+            else:
+
+                status = "GREEN"
+
+            text(
+                f"TIME {sim.time:.1f}s"
+                f"  |  {timescale}x"
+                f"  |  {status}",
+                24,
+                86,
                 MUTED
             )
 
-            draw_text(
-                screen,
-                small,
-                f"SIM SPEED: {simulator.time_scale}x",
-                25,
-                110,
-                MUTED
-            )
+            # =================================================
+            # CAUTION BANNER
+            # ========================================================
+
+            if sim.caution_timer > 0:
+
+                text(
+                    "CAUTION - WRECK ON TRACK",
+                    320,
+                    40,
+                    YELLOW,
+                    big
+                )
 
             # =================================================
             # CONTROLS
-            # =================================================
+            # ========================================================
 
-            draw_text(
-                screen,
-                small,
-                (
-                    "SPACE: Pause  |  "
-                    "1/2/4: Speed  |  "
-                    "N: Next Race  |  "
-                    "ESC: Exit"
-                ),
-                25,
-                755,
+            text(
+                "SPACE Pause | "
+                "1/2/4 Speed | "
+                "N Next | "
+                "C Crash Selected | "
+                "ESC Exit",
+                24,
+                757,
                 MUTED
             )
 
             # =================================================
-            # PAUSE DISPLAY
-            # =================================================
-
-            if simulator.paused:
-
-                draw_text(
-                    screen,
-                    big,
-                    "PAUSED",
-                    390,
-                    335,
-                    YELLOW
-                )
-
-            # =================================================
-            # RACE COMPLETE
-            # =================================================
-
-            if simulator.complete:
-
-                winner = simulator.results[0]
-
-                draw_text(
-                    screen,
-                    big,
-                    f"WINNER: #{winner.number}",
-                    340,
-                    325,
-                    YELLOW
-                )
-
-            # =================================================
-            # LEADERBOARD PANEL
-            # =================================================
+            # SIDE PANEL
+            # ========================================================
 
             pygame.draw.rect(
                 screen,
                 PANEL,
                 (
-                    955,
+                    950,
                     0,
-                    325,
+                    330,
                     HEIGHT
                 )
             )
 
-            draw_text(
-                screen,
-                big,
+            text(
                 "LIVE TIMING",
-                975,
-                20
+                969,
+                19,
+                WHITE,
+                big
             )
 
-            draw_text(
-                screen,
-                small,
-                f"SESSION {simulator.race_number:03d}",
-                975,
-                58,
-                MUTED
-            )
-
-            draw_text(
-                screen,
-                small,
-                "POS    CAR    LAP    FUEL    TIRES",
-                975,
-                117,
-                MUTED
+            text(
+                "POS CAR LAP FUEL TIRES STATUS",
+                969,
+                67,
+                MUTED,
+                small
             )
 
             # =================================================
-            # SORT LEADERBOARD
-            # =================================================
+            # LEADERBOARD
+            # ========================================================
 
-            leaderboard = sorted(
-                simulator.cars,
+            board = sorted(
+                sim.cars,
                 key=lambda car: (
-                    car.race_progress()
+
+                    0 if car.retired else 1,
+
+                    (
+                        sim.lap_limit * TAU
+
+                        + (
+                            len(sim.cars)
+                            - car.finish_position
+                        ) * 0.01
+
+                        if car.finished
+
+                        else car.progress
+                    )
                 ),
                 reverse=True
             )
 
-            for rank, car in enumerate(leaderboard):
+            for i, car in enumerate(board):
 
-                y = 150 + rank * 27
+                if car.retired:
 
-                if car.number == simulator.selected_car:
+                    car_status = "DNF"
 
-                    pygame.draw.rect(
-                        screen,
-                        (54, 66, 76),
-                        (
-                            966,
-                            y - 4,
-                            306,
-                            25
-                        ),
-                        border_radius=3
-                    )
+                elif car.finished:
 
-                draw_text(
-                    screen,
-                    small,
-                    f"{rank + 1:02d}",
-                    976,
-                    y,
-                    YELLOW if rank == 0 else WHITE
-                )
+                    car_status = "FIN"
 
-                pygame.draw.rect(
-                    screen,
-                    car.color,
-                    (
-                        1010,
-                        y + 4,
-                        10,
-                        10
-                    )
-                )
+                else:
 
-                draw_text(
-                    screen,
-                    small,
-                    f"#{car.number}",
-                    1027,
-                    y
-                )
+                    car_status = "RUN"
 
-                draw_text(
-                    screen,
-                    small,
-                    f"{car.laps}/{TOTAL_LAPS}",
-                    1073,
-                    y
-                )
+                if car.number == sim.selected:
 
-                draw_text(
-                    screen,
-                    small,
-                    f"{car.fuel:.0f}%",
-                    1135,
-                    y,
-                    condition_color(car.fuel)
-                )
+                    color = YELLOW
 
-                draw_text(
-                    screen,
-                    small,
-                    f"{car.tires:.0f}%",
-                    1202,
-                    y,
-                    condition_color(car.tires)
+                elif car.retired:
+
+                    color = RED
+
+                else:
+
+                    color = WHITE
+
+                text(
+                    f"{i + 1:>2}  "
+                    f"#{car.number:<3} "
+                    f"{car.laps:>2}  "
+                    f"{car.fuel:>3.0f}%  "
+                    f"{car.tires:>3.0f}%  "
+                    f"{car_status}",
+                    970,
+                    94 + i * 25,
+                    color,
+                    small
                 )
 
             # =================================================
-            # SELECTED CAR
-            # =================================================
+            # SELECTED VEHICLE
+            # ========================================================
 
             selected = next(
                 car
-                for car in simulator.cars
-                if car.number == simulator.selected_car
+                for car in sim.cars
+                if car.number == sim.selected
             )
+
+            recommendation, explanation = (
+                sim.recommendation(selected)
+            )
+
+            # =================================================
+            # ADVISOR PANEL
+            # ========================================================
 
             pygame.draw.line(
                 screen,
-                (65, 79, 89),
-                (975, 491),
-                (1260, 491),
-                1
+                (67, 79, 89),
+                (968, 420),
+                (1260, 420)
             )
 
-            draw_text(
-                screen,
-                font,
-                f"CAR #{selected.number}",
-                975,
-                505,
-                selected.color
+            text(
+                f"OBSERVER | CAR #{selected.number}",
+                968,
+                437
             )
 
-            draw_text(
-                screen,
-                small,
-                f"DRIVER: {selected.personality}",
-                975,
-                530
+            rec_color = (
+                RED
+                if "BRAKE" in recommendation
+                else YELLOW
             )
 
-            draw_text(
-                screen,
-                small,
-                f"ACTION: {selected.action}",
-                975,
-                555
+            text(
+                recommendation,
+                968,
+                467,
+                rec_color,
+                big
             )
 
-            draw_text(
-                screen,
-                small,
-                f"PIT: {selected.pit_state.upper()}",
-                975,
-                580
-            )
-
-            draw_text(
-                screen,
-                small,
-                f"PIT STOPS: {selected.pit_stops}",
-                975,
-                605
-            )
-
-            # =================================================
-            # CONDITION BARS
-            # =================================================
-
-            draw_text(
-                screen,
-                small,
-                "FUEL",
-                975,
-                629,
+            text(
+                explanation[:42],
+                968,
+                507,
                 MUTED
             )
 
-            draw_bar(
-                screen,
-                1028,
-                634,
-                95,
-                selected.fuel,
-                condition_color(selected.fuel)
+            # =================================================
+            # VEHICLE STATUS
+            # ========================================================
+
+            text(
+                f"ACTION: {selected.action[:32]}",
+                968,
+                550
             )
 
-            draw_text(
-                screen,
-                small,
-                "TIRES",
-                1140,
-                629,
-                MUTED
+            text(
+                f"PIT: {selected.pit_state.upper()}"
+                f"  STOPS: {selected.pit_stops}",
+                968,
+                575
             )
 
-            draw_bar(
-                screen,
-                1190,
-                634,
-                70,
-                selected.tires,
-                condition_color(selected.tires)
+            # =================================================
+            # WRECK STATUS
+            # ========================================================
+
+            wreck_count = len(
+                sim.wrecks()
+            )
+
+            text(
+                f"ACTIVE WRECKS: {wreck_count}",
+                968,
+                600,
+                RED if wreck_count else MUTED
+            )
+
+            text(
+                f"WRECK CLEANUP: "
+                f"{WRECK_SECONDS:g} sim seconds",
+                968,
+                622,
+                MUTED,
+                small
             )
 
             # =================================================
             # RACE EVENTS
-            # =================================================
+            # ========================================================
 
             pygame.draw.line(
                 screen,
-                (65, 79, 89),
-                (975, 655),
-                (1260, 655),
-                1
+                (67, 79, 89),
+                (968, 648),
+                (1260, 648)
             )
 
-            draw_text(
-                screen,
-                font,
+            text(
                 "RACE EVENTS",
-                975,
-                665
+                968,
+                660
             )
 
             for i, message in enumerate(
-                simulator.events[:5]
+                sim.events[:5]
             ):
 
-                draw_text(
-                    screen,
-                    small,
-                    message[:39],
-                    975,
-                    690 + i * 21,
-                    MUTED
+                text(
+                    message[:40],
+                    968,
+                    686 + i * 20,
+                    MUTED,
+                    small
                 )
 
             pygame.display.flip()
 
     finally:
 
-        if simulator.telemetry_file:
-
-            simulator.telemetry_file.close()
+        sim.close()
 
         pygame.quit()
 
@@ -2257,6 +2879,94 @@ def main():
 # ============================================================
 # APPLICATION ENTRY POINT
 # ============================================================
+
+def main():
+
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument(
+        "--headless",
+        action="store_true"
+    )
+
+    parser.add_argument(
+        "--races",
+        type=int,
+        default=1
+    )
+
+    parser.add_argument(
+        "--laps",
+        type=int,
+        default=DEFAULT_LAPS
+    )
+
+    parser.add_argument(
+        "--no-auto-crashes",
+        action="store_true",
+        help="Disable scheduled incidents"
+    )
+
+    args = parser.parse_args()
+
+    if args.races < 1 or args.laps < 1:
+
+        parser.error(
+            "--races and --laps must be positive"
+        )
+
+    sim = RaceSimulator(
+        laps=args.laps,
+        auto_incidents=(
+            not args.no_auto_crashes
+        )
+    )
+
+    # ========================================================
+    # GRAPHICAL MODE
+    # ========================================================
+
+    if not args.headless:
+
+        run_graphical(sim)
+        return
+
+    # ========================================================
+    # HEADLESS MODE
+    # ========================================================
+
+    try:
+
+        for i in range(args.races):
+
+            if i:
+                sim.start_new_race()
+
+            while not sim.complete:
+
+                sim.update(0.2)
+
+            finishers = len(
+                sim.results
+            )
+
+            dnfs = sum(
+                car.retired
+                for car in sim.cars
+            )
+
+            print(
+                f"Race {sim.race_number}: "
+                f"{finishers} finishers, "
+                f"{dnfs} DNFs; "
+                f"auto incidents: {sim.auto_crashes}",
+                flush=True
+            )
+
+    finally:
+
+        sim.close()
+
 
 if __name__ == "__main__":
 
