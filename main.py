@@ -43,6 +43,8 @@ from pathlib import Path
 
 TAU = math.tau
 
+FINISH_ANGLE = 0.5 * math.pi
+
 WIDTH = 1280
 HEIGHT = 800
 FPS = 60
@@ -330,7 +332,7 @@ class Car:
         return max(
             0,
             int(
-                (self.progress + 1e-8) / TAU
+                (self.progress - FINISH_ANGLE + 1e-8) / TAU
             )
         )
 
@@ -639,7 +641,7 @@ class RaceSimulator:
 
                 color=COLORS[i],
 
-                progress=-i * 0.13,
+                progress=FINISH_ANGLE - i * 0.13,
 
                 lane=lane,
 
@@ -1615,12 +1617,11 @@ class RaceSimulator:
         # ====================================================
 
         if (
-            car.progress
-            >= self.lap_limit * TAU
+            car.progress >= FINISH_ANGLE + self.lap_limit * TAU
         ):
 
             car.progress = (
-                self.lap_limit * TAU
+                FINISH_ANGLE + self.lap_limit * TAU
             )
 
             car.finished = True
@@ -2530,8 +2531,8 @@ def run_graphical(sim):
             pygame.draw.line(
                 screen,
                 WHITE,
-                pos(0, -65),
-                pos(0, 65),
+                pos(FINISH_ANGLE, -65),
+                pos(FINISH_ANGLE, 65),
                 7
             )
 
@@ -2691,7 +2692,7 @@ def run_graphical(sim):
                     0 if car.retired else 1,
 
                     (
-                        sim.lap_limit * TAU
+                        FINISH_ANGLE + sim.lap_limit * TAU
 
                         + (
                             len(sim.cars)
