@@ -146,7 +146,7 @@ def pos(theta, offset=0.0):
 
     return (
         CX + (A + offset) * math.cos(theta),
-        CY + (B + offset) * math.sin(theta)
+        CY - (B + offset) * math.sin(theta)
     )
 
 
@@ -2114,9 +2114,9 @@ def run_graphical(sim):
         )
 
         dy = (
-            (B + offset)
+            -(B + offset)
             * math.cos(theta)
-            + car.lateral_speed
+            - car.lateral_speed
             * math.sin(theta)
         )
 
