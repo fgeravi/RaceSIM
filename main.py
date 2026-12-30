@@ -1,6 +1,6 @@
 """
-RaceVision V2.7.2
-Dynamic Pit Merge Edition
+RaceVision V2.7.3
+Predictive Pit Merge Edition
 
 Features:
 - Real 2026 NASCAR Cup Series driver names and numbers
@@ -94,6 +94,18 @@ EARLY_PIT_TIRES = 70.0
 MERGE_LOOK_BEHIND = 0.25
 
 # PIT_MERGE_V272
+PREDICTIVE_PIT_MERGE_V273 = True
+
+# Extra clearance at the end of a merge.
+# Angular distance, not pixels.
+MERGE_FINISH_GAP = 0.16
+
+# Check traffic for a short period after
+# the merging car enters the racing lane.
+MERGE_EXTRA_LOOKAHEAD = 0.65
+
+# Number of positions checked along the merge.
+MERGE_PREDICTION_STEPS = 16
 # Use realistic gaps plus physical hitbox checks.
 PIT_MERGE_MIN_CLEARANCE = 0.12
 PIT_MERGE_REACTION_TIME = 0.65
@@ -1216,6 +1228,38 @@ class RaceSimulator:
         if not 0 <= lane < len(LANES):
             return False
 
+        # Protect a pit merge already underway.
+        # Do not initiate a lane change into the
+        # inside lane near the merge corridor.
+
+        if lane == 0:
+
+            for merging in self.cars:
+
+                if merging is car:
+                    continue
+
+                if merging.pit_state != "exit":
+                    continue
+
+                if not getattr(
+                    merging,
+                    "merge_approved",
+                    False
+                ):
+                    continue
+
+                separation = abs(
+                    (
+                        car.progress
+                        - merging.progress
+                        + math.pi
+                    ) % TAU - math.pi
+                )
+
+                if separation < 0.65:
+                    return False
+
         target = LANES[lane]
 
         for other in self.cars:
@@ -2010,25 +2054,25 @@ class RaceSimulator:
 
 
 
+
     def pit_merge_clear(self, car):
 
         """
-        V2.7.2 — Dynamic pit-merge clearance.
+        Predict traffic during the complete pit merge.
 
-        Allow cars to merge into moderately sized
-        openings while preventing physical overlap.
+        A pit-exit car may join only if its expected
+        trajectory remains clear of cars already
+        racing in the inside lane.
 
-        Checks:
-        - Space ahead
-        - Approaching traffic
-        - Vehicle speed
-        - Physical vehicle hitboxes
-        - Other pit-exit vehicles
+        This is an approximation based on currently
+        observed positions and speeds. The normal
+        physical collision solver still operates
+        during the actual movement.
         """
 
-        # --------------------------------------------
-        # CHECK OTHER ACTIVE PIT MERGES
-        # --------------------------------------------
+        # ====================================================
+        # ONLY ONE CAR MAY BE ACTIVELY MERGING
+        # ====================================================
 
         for other in self.cars:
 
@@ -2038,7 +2082,7 @@ class RaceSimulator:
             if other.finished:
                 continue
 
-            if other.retired and not other.wreck_visible:
+            if other.retired:
                 continue
 
             if (
@@ -2051,25 +2095,168 @@ class RaceSimulator:
             ):
                 return False
 
-        # --------------------------------------------
-        # CHECK TARGET TRACK POSITION
-        # --------------------------------------------
+        # ====================================================
+        # PREDICT THE MERGING CAR'S TRAJECTORY
+        # ====================================================
 
-        merge_progress = (
-            math.floor(car.progress / TAU) * TAU
-            + PIT_EXIT
+        base = math.floor(
+            car.progress / TAU
+        ) * TAU
+
+        start_progress = base + PIT_MERGE_GATE
+        end_progress = base + PIT_EXIT
+
+        merge_distance = (
+            end_progress - start_progress
         )
 
-        if not self.position_clear(
-            car,
-            merge_progress,
-            LANES[0]
-        ):
-            return False
+        merge_speed = max(
+            PIT_TRAVEL_SPEED,
+            0.01
+        )
 
-        # --------------------------------------------
-        # CHECK RACING TRAFFIC
-        # --------------------------------------------
+        merge_duration = (
+            merge_distance / merge_speed
+        )
+
+        # ====================================================
+        # CHECK CURRENT AND FUTURE POSITIONS
+        # ====================================================
+
+        for step in range(
+            MERGE_PREDICTION_STEPS + 1
+        ):
+
+            fraction = (
+                step / MERGE_PREDICTION_STEPS
+            )
+
+            future_time = (
+                fraction * merge_duration
+            )
+
+            # Where the pit-exit car will be.
+            merge_progress = (
+                start_progress
+                + merge_distance * fraction
+            )
+
+            merge_offset = (
+                PIT_OFFSET
+                + (
+                    LANES[0] - PIT_OFFSET
+                ) * ease(fraction)
+            )
+
+            merge_x, merge_y = pos(
+                merge_progress % TAU,
+                merge_offset
+            )
+
+            merge_corners = self.vehicle_corners(
+                car,
+                merge_progress,
+                merge_offset
+            )
+
+            for other in self.cars:
+
+                if other is car:
+                    continue
+
+                if other.finished:
+                    continue
+
+                if (
+                    other.retired
+                    and not other.wreck_visible
+                ):
+                    continue
+
+                if other.pit_state != "track":
+                    continue
+
+                # Predict the other car's position
+                # using its current forward speed.
+
+                other_progress = (
+                    other.progress
+                    + other.speed * future_time
+                )
+
+                # If another car is already moving
+                # toward the inside lane, include
+                # that possible conflict.
+
+                other_offset = (
+                    other.visual_offset()
+                )
+
+                if (
+                    other.changing()
+                    and other.lane_to
+                    < other_offset
+                ):
+
+                    other_offset = min(
+                        other_offset,
+                        other.lane_to
+                    )
+
+                other_x, other_y = pos(
+                    other_progress % TAU,
+                    other_offset
+                )
+
+                distance = math.hypot(
+                    merge_x - other_x,
+                    merge_y - other_y
+                )
+
+                # Skip distant traffic.
+                if distance > 85:
+                    continue
+
+                other_corners = (
+                    self.vehicle_corners(
+                        other,
+                        other_progress,
+                        other_offset
+                    )
+                )
+
+                if self.rectangles_overlap(
+                    merge_corners,
+                    other_corners
+                ):
+
+                    return False
+
+                # As the car approaches the racing
+                # lane, require a meaningful gap
+                # beyond mere non-overlap.
+
+                if merge_offset > -65:
+
+                    angular_gap = abs(
+                        (
+                            other_progress
+                            - merge_progress
+                            + math.pi
+                        ) % TAU - math.pi
+                    )
+
+                    if (
+                        other_offset < -15
+                        and angular_gap
+                        < MERGE_FINISH_GAP
+                    ):
+
+                        return False
+
+        # ====================================================
+        # CHECK THE PERIOD IMMEDIATELY AFTER MERGING
+        # ====================================================
 
         for other in self.cars:
 
@@ -2082,65 +2269,45 @@ class RaceSimulator:
             if other.pit_state != "track":
                 continue
 
-            occupies_inside = (
-                other.visual_offset() < -15.0
-                or (
+            if (
+                other.visual_offset() >= -15
+                and not (
                     other.changing()
                     and other.lane_to <= LANES[0]
                 )
-            )
-
-            if not occupies_inside:
+            ):
                 continue
 
-            # Signed position of traffic relative
-            # to the location where the merging car
-            # will enter the racing lane.
+            future_time = (
+                merge_duration
+                + MERGE_EXTRA_LOOKAHEAD
+            )
 
-            gap = (
+            other_future = (
                 other.progress
-                - merge_progress
-                + math.pi
-            ) % TAU - math.pi
+                + other.speed * future_time
+            )
 
-            # ----------------------------------------
-            # SPACE AHEAD
-            # ----------------------------------------
+            # Approximate the newly merged car
+            # accelerating along the inside lane.
 
-            if (
-                0.0 <= gap
-                < MERGE_LOOK_AHEAD
-            ):
+            car_future = (
+                end_progress
+                + PIT_TRAVEL_SPEED
+                * MERGE_EXTRA_LOOKAHEAD
+            )
+
+            angular_gap = abs(
+                (
+                    other_future
+                    - car_future
+                    + math.pi
+                ) % TAU - math.pi
+            )
+
+            if angular_gap < MERGE_FINISH_GAP:
+
                 return False
-
-            # ----------------------------------------
-            # APPROACHING TRAFFIC BEHIND
-            # ----------------------------------------
-
-            if gap < 0.0:
-
-                # Faster approaching cars require
-                # more room, but not huge gaps.
-
-                closing_speed = max(
-                    0.0,
-                    other.speed - PIT_TRAVEL_SPEED
-                )
-
-                needed = (
-                    PIT_MERGE_MIN_CLEARANCE
-                    + closing_speed
-                    * PIT_MERGE_REACTION_TIME
-                )
-
-                needed = clamp(
-                    needed,
-                    0.12,
-                    MERGE_LOOK_BEHIND
-                )
-
-                if abs(gap) < needed:
-                    return False
 
         return True
 
@@ -3544,7 +3711,7 @@ def run_graphical(sim):
     )
 
     pygame.display.set_caption(
-        "RaceVision V2.7.2 | Dynamic Pit Merge"
+        "RaceVision V2.7.3 | Predictive Pit Merge"
     )
 
     clock = pygame.time.Clock()
