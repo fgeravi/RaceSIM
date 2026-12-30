@@ -3,72 +3,96 @@
     "style": "aggressive",
     "skill": 0.9,
     "aggression": 0.35,
-    "inside_bias": 0.3
+    "inside_bias": 0.3,
+    "name": "Kyle Larson",
+    "team": "Hendrick Motorsports"
   },
   "9": {
     "style": "defensive",
     "skill": 0.97,
     "aggression": 0.46,
-    "inside_bias": 0.43
+    "inside_bias": 0.43,
+    "name": "Chase Elliott",
+    "team": "Hendrick Motorsports"
   },
   "11": {
     "style": "balanced",
     "skill": 1.04,
     "aggression": 0.57,
-    "inside_bias": 0.56
+    "inside_bias": 0.56,
+    "name": "Denny Hamlin",
+    "team": "Joe Gibbs Racing"
   },
   "12": {
     "style": "cautious",
     "skill": 0.94,
     "aggression": 0.68,
-    "inside_bias": 0.69
+    "inside_bias": 0.69,
+    "name": "Ryan Blaney",
+    "team": "Team Penske"
   },
-  "18": {
+  "23": {
     "style": "aggressive",
     "skill": 1.01,
     "aggression": 0.79,
-    "inside_bias": 0.82
+    "inside_bias": 0.82,
+    "name": "Bubba Wallace",
+    "team": "23XI Racing"
   },
   "20": {
     "style": "defensive",
     "skill": 0.91,
     "aggression": 0.35,
-    "inside_bias": 0.35
+    "inside_bias": 0.35,
+    "name": "Christopher Bell",
+    "team": "Joe Gibbs Racing"
   },
   "22": {
     "style": "balanced",
     "skill": 0.98,
     "aggression": 0.46,
-    "inside_bias": 0.48
+    "inside_bias": 0.48,
+    "name": "Joey Logano",
+    "team": "Team Penske"
   },
   "24": {
     "style": "cautious",
     "skill": 1.05,
     "aggression": 0.57,
-    "inside_bias": 0.61
+    "inside_bias": 0.61,
+    "name": "William Byron",
+    "team": "Hendrick Motorsports"
   },
-  "31": {
+  "45": {
     "style": "aggressive",
     "skill": 0.95,
     "aggression": 0.68,
-    "inside_bias": 0.74
+    "inside_bias": 0.74,
+    "name": "Tyler Reddick",
+    "team": "23XI Racing"
   },
   "42": {
     "style": "defensive",
     "skill": 1.02,
     "aggression": 0.79,
-    "inside_bias": 0.87
+    "inside_bias": 0.87,
+    "name": "John Hunter Nemechek",
+    "team": "Legacy Motor Club"
   },
   "48": {
     "style": "balanced",
     "skill": 0.92,
     "aggression": 0.35,
-    "inside_bias": 0.4
+    "inside_bias": 0.4,
+    "name": "Alex Bowman",
+    "team": "Hendrick Motorsports"
   },
-  "88": {
+  "2": {
     "style": "cautious",
     "skill": 0.99,
     "aggression": 0.46,
-    "inside_bias": 0.53
+    "inside_bias": 0.53,
+    "name": "Austin Cindric",
+    "team": "Team Penske"
   }
 }

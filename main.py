@@ -1,9 +1,11 @@
 """
-RaceVision V2.3.1
+RaceVision V2.4
+NASCAR Driver Edition
 
 Features:
-- Intelligent driver decisions
+- Real 2026 NASCAR Cup Series driver names and numbers
 - Persistent driver personalities
+- Intelligent driver decisions
 - Smooth lane changes
 - Stock car graphics
 - Fuel and tire management
@@ -17,11 +19,16 @@ Features:
 - Yellow flag cautions
 - Tactical racing advisor
 - Center-field RaceVision branding
+- NASCAR driver leaderboard
+- Driver identity in telemetry
 - CSV telemetry
 - Headless simulation
 
 The tactical observer reads simulator positions,
 not camera images.
+
+RaceVisionAI is a separate computer-vision project
+and should independently identify cars from video.
 
 Automatic incidents are deliberately controlled
 to keep normal race completion rates high.
@@ -83,28 +90,130 @@ CAUTION_SECONDS = 4.0
 
 
 # ============================================================
-# VEHICLES
+# NASCAR 2026 DRIVER DATABASE
 # ============================================================
 
-NUMBERS = (
-    5, 9, 11, 12, 18, 20,
-    22, 24, 31, 42, 48, 88
-)
+NASCAR_DRIVERS = {
 
-COLORS = (
-    (245, 84, 75),
-    (74, 167, 239),
-    (245, 202, 70),
-    (165, 119, 240),
-    (71, 214, 158),
-    (248, 134, 70),
-    (224, 99, 172),
-    (91, 208, 227),
-    (220, 219, 203),
-    (135, 200, 90),
-    (245, 157, 193),
-    (189, 198, 212)
-)
+    5: {
+        "name": "Kyle Larson",
+        "team": "Hendrick Motorsports",
+        "manufacturer": "Chevrolet",
+        "color": (54, 146, 239)
+    },
+
+    9: {
+        "name": "Chase Elliott",
+        "team": "Hendrick Motorsports",
+        "manufacturer": "Chevrolet",
+        "color": (35, 105, 220)
+    },
+
+    11: {
+        "name": "Denny Hamlin",
+        "team": "Joe Gibbs Racing",
+        "manufacturer": "Toyota",
+        "color": (245, 84, 75)
+    },
+
+    12: {
+        "name": "Ryan Blaney",
+        "team": "Team Penske",
+        "manufacturer": "Ford",
+        "color": (241, 191, 58)
+    },
+
+    23: {
+        "name": "Bubba Wallace",
+        "team": "23XI Racing",
+        "manufacturer": "Toyota",
+        "color": (111, 210, 225)
+    },
+
+    20: {
+        "name": "Christopher Bell",
+        "team": "Joe Gibbs Racing",
+        "manufacturer": "Toyota",
+        "color": (234, 199, 64)
+    },
+
+    22: {
+        "name": "Joey Logano",
+        "team": "Team Penske",
+        "manufacturer": "Ford",
+        "color": (239, 203, 76)
+    },
+
+    24: {
+        "name": "William Byron",
+        "team": "Hendrick Motorsports",
+        "manufacturer": "Chevrolet",
+        "color": (244, 121, 57)
+    },
+
+    45: {
+        "name": "Tyler Reddick",
+        "team": "23XI Racing",
+        "manufacturer": "Toyota",
+        "color": (214, 100, 172)
+    },
+
+    42: {
+        "name": "John Hunter Nemechek",
+        "team": "Legacy Motor Club",
+        "manufacturer": "Toyota",
+        "color": (107, 207, 117)
+    },
+
+    48: {
+        "name": "Alex Bowman",
+        "team": "Hendrick Motorsports",
+        "manufacturer": "Chevrolet",
+        "color": (161, 113, 235)
+    },
+
+    2: {
+        "name": "Austin Cindric",
+        "team": "Team Penske",
+        "manufacturer": "Ford",
+        "color": (235, 88, 95)
+    }
+}
+
+
+NUMBERS = tuple(NASCAR_DRIVERS.keys())
+
+
+# ============================================================
+# NASCAR HELPER FUNCTIONS
+# ============================================================
+
+def get_driver(number):
+
+    return NASCAR_DRIVERS.get(
+        number,
+        {
+            "name": "Unknown Driver",
+            "team": "Unknown Team",
+            "manufacturer": "Unknown",
+            "color": (180, 180, 180)
+        }
+    )
+
+
+def get_driver_name(number):
+
+    return get_driver(number)["name"]
+
+
+def get_driver_team(number):
+
+    return get_driver(number)["team"]
+
+
+def get_driver_manufacturer(number):
+
+    return get_driver(number)["manufacturer"]
 
 
 # ============================================================
@@ -197,30 +306,22 @@ def load_profiles():
         exist_ok=True
     )
 
+    saved = {}
+
     if path.exists():
 
-        saved = json.loads(
-            path.read_text(encoding="utf-8")
-        )
+        try:
 
-        required = (
-            "style",
-            "skill",
-            "aggression",
-            "inside_bias"
-        )
-
-        valid = all(
-            str(number) in saved
-            and all(
-                key in saved[str(number)]
-                for key in required
+            loaded = json.loads(
+                path.read_text(encoding="utf-8")
             )
-            for number in NUMBERS
-        )
 
-        if valid:
-            return saved
+            if isinstance(loaded, dict):
+                saved = loaded
+
+        except (json.JSONDecodeError, OSError):
+
+            saved = {}
 
     styles = (
         "aggressive",
@@ -229,36 +330,70 @@ def load_profiles():
         "cautious"
     )
 
-    saved = {}
+    required = (
+        "style",
+        "skill",
+        "aggression",
+        "inside_bias"
+    )
+
+    updated = {}
 
     for i, number in enumerate(NUMBERS):
 
-        saved[str(number)] = {
+        key = str(number)
 
-            "style": styles[i % 4],
+        existing = saved.get(key, {})
 
-            "skill": round(
-                0.90 + (i * 7 % 17) / 100,
-                2
-            ),
-
-            "aggression": round(
-                0.35 + (i * 11 % 55) / 100,
-                2
-            ),
-
-            "inside_bias": round(
-                0.30 + (i * 13 % 60) / 100,
-                2
+        if (
+            isinstance(existing, dict)
+            and all(
+                field in existing
+                for field in required
             )
-        }
+        ):
+
+            profile = {
+                field: existing[field]
+                for field in required
+            }
+
+        else:
+
+            profile = {
+
+                "style": styles[i % 4],
+
+                "skill": round(
+                    0.90 + (i * 7 % 17) / 100,
+                    2
+                ),
+
+                "aggression": round(
+                    0.35 + (i * 11 % 55) / 100,
+                    2
+                ),
+
+                "inside_bias": round(
+                    0.30 + (i * 13 % 60) / 100,
+                    2
+                )
+            }
+
+        # Store identity for easier inspection.
+        # Driving behavior remains simulated.
+
+        profile["name"] = get_driver_name(number)
+        profile["team"] = get_driver_team(number)
+
+        updated[key] = profile
 
     path.write_text(
-        json.dumps(saved, indent=2) + "\n",
+        json.dumps(updated, indent=2) + "\n",
         encoding="utf-8"
     )
 
-    return saved
+    return updated
 
 
 # ============================================================
@@ -318,6 +453,27 @@ class Car:
     crash_reason: str = ""
 
     # --------------------------------------------------------
+    # NASCAR IDENTITY
+    # --------------------------------------------------------
+
+    @property
+    def name(self):
+
+        return get_driver_name(self.number)
+
+    @property
+    def team(self):
+
+        return get_driver_team(self.number)
+
+    @property
+    def manufacturer(self):
+
+        return get_driver_manufacturer(
+            self.number
+        )
+
+    # --------------------------------------------------------
     # TRACK POSITION
     # --------------------------------------------------------
 
@@ -332,7 +488,8 @@ class Car:
         return max(
             0,
             int(
-                (self.progress - FINISH_ANGLE + 1e-8) / TAU
+                (self.progress - FINISH_ANGLE + 1e-8)
+                / TAU
             )
         )
 
@@ -349,8 +506,6 @@ class Car:
     # --------------------------------------------------------
 
     def visual_offset(self):
-
-        # Retired vehicles stay where they crashed.
 
         if self.retired:
             return self.offset
@@ -411,8 +566,6 @@ class Car:
         lane,
         emergency=False
     ):
-
-        # Prevent invalid lane indices.
 
         if not 0 <= lane < len(LANES):
             return False
@@ -502,8 +655,6 @@ class RaceSimulator:
 
         self.auto_incidents = auto_incidents
 
-        # Continue numbering from existing race files.
-
         ids = [
             int(path.stem[5:])
 
@@ -584,9 +735,6 @@ class RaceSimulator:
 
         if self.auto_incidents:
 
-            # 75% of races have one scheduled crash.
-            # 25% have two scheduled crash opportunities.
-
             self.auto_budget = random.choice(
                 (1, 1, 1, 2)
             )
@@ -624,7 +772,7 @@ class RaceSimulator:
         self.incident_index = 0
 
         # ====================================================
-        # CREATE VEHICLES
+        # CREATE NASCAR VEHICLES
         # ====================================================
 
         for i, number in enumerate(NUMBERS):
@@ -633,13 +781,15 @@ class RaceSimulator:
                 str(number)
             ]
 
+            driver = get_driver(number)
+
             lane = i % 3
 
             car = Car(
 
                 number=number,
 
-                color=COLORS[i],
+                color=driver["color"],
 
                 progress=FINISH_ANGLE - i * 0.13,
 
@@ -695,6 +845,11 @@ class RaceSimulator:
                 self.telemetry_file
             )
 
+            # Existing telemetry columns remain
+            # in their original positions.
+            #
+            # Driver name is appended at the end.
+
             self.telemetry_writer.writerow([
                 "race",
                 "time",
@@ -714,7 +869,8 @@ class RaceSimulator:
                 "retired",
                 "wreck_visible",
                 "crash_reason",
-                "incident_source"
+                "incident_source",
+                "driver_name"
             ])
 
         self.log(
@@ -744,8 +900,6 @@ class RaceSimulator:
         ahead=0.22,
         behind=0.16
     ):
-
-        # FIX: Reject invalid lanes first.
 
         if not 0 <= lane < len(LANES):
             return False
@@ -922,17 +1076,12 @@ class RaceSimulator:
             if victim.retired or victim.finished:
                 continue
 
-            # Maximum two automatic retirements.
-
             if automatic:
 
                 if self.auto_crashes >= 2:
                     break
 
                 self.auto_crashes += 1
-
-            # Freeze the physical position BEFORE
-            # changing retirement state.
 
             victim.offset = (
                 victim.visual_offset()
@@ -957,7 +1106,8 @@ class RaceSimulator:
             victim.crash_reason = reason
 
             self.log(
-                f"CRASH #{victim.number}: {reason}"
+                f"CRASH #{victim.number} "
+                f"{victim.name}: {reason}"
             )
 
             self.caution_timer = max(
@@ -996,9 +1146,6 @@ class RaceSimulator:
         if leader < threshold:
             return
 
-        # Do not schedule another crash while
-        # an existing wreck remains on track.
-
         if self.wrecks():
             return
 
@@ -1014,8 +1161,6 @@ class RaceSimulator:
 
         if not candidates:
             return
-
-        # Select from the front half of the field.
 
         candidates.sort(
             key=lambda car: car.progress,
@@ -1068,7 +1213,7 @@ class RaceSimulator:
             return float("inf")
 
         # ====================================================
-        # SEARCH FOR AN ESCAPE LANE
+        # SEARCH FOR ESCAPE LANE
         # ====================================================
 
         if (
@@ -1082,15 +1227,6 @@ class RaceSimulator:
                 car.lane - 1,
                 car.lane + 1
             ):
-
-                # ============================================
-                # CRITICAL BUG FIX
-                # ============================================
-
-                # Check the lane index BEFORE using
-                # LANES[lane]. This prevents IndexError
-                # when a car is already in the innermost
-                # or outermost lane.
 
                 if not 0 <= lane < len(LANES):
                     continue
@@ -1182,8 +1318,6 @@ class RaceSimulator:
 
         if car.cooldown > 0:
             return
-
-        # Prioritize wreck avoidance.
 
         _, wreck = self.hazard(car)
 
@@ -1292,9 +1426,6 @@ class RaceSimulator:
                 if target < previous
                 else "OUTSIDE PASS"
             )
-
-        # Ordinary passing does not cause a DNF.
-        # Controlled incidents are handled separately.
 
     # ========================================================
     # PIT OPERATIONS
@@ -1645,12 +1776,6 @@ class RaceSimulator:
 
     def check_collisions(self):
 
-        # Ordinary car-to-car contact does not
-        # cause DNFs in this version.
-        #
-        # Secondary collisions with wrecks are
-        # possible, but automatic DNFs are capped.
-
         if self.auto_crashes >= 2:
             return
 
@@ -1777,7 +1902,9 @@ class RaceSimulator:
 
                 car.crash_reason,
 
-                source
+                source,
+
+                car.name
             ])
 
     # ========================================================
@@ -1814,15 +1941,9 @@ class RaceSimulator:
                 self.caution_timer - step
             )
 
-            # Remove wrecks after cleanup time.
-
             self.clear_wrecks()
 
-            # Generate controlled incidents.
-
             self.spawn_auto_incident()
-
-            # Update all racing cars.
 
             for car in self.cars:
 
@@ -1831,11 +1952,7 @@ class RaceSimulator:
                     step
                 )
 
-            # Check secondary collisions only.
-
             self.check_collisions()
-
-            # Record telemetry every 0.2 seconds.
 
             self.record_timer += step
 
@@ -1919,8 +2036,6 @@ class RaceSimulator:
                 car.lane + 1
             ):
 
-                # FIX: Validate before indexing.
-
                 if not 0 <= lane < len(LANES):
                     continue
 
@@ -1964,8 +2079,6 @@ class RaceSimulator:
             and gap < 0.17
         ):
 
-            # Car ahead moving outward.
-
             if (
                 lead.lateral_speed > 9
                 and car.lane > 0
@@ -1979,8 +2092,6 @@ class RaceSimulator:
                     "MOVE INSIDE",
                     f"#{lead.number} moving outward"
                 )
-
-            # Car ahead moving inward.
 
             if (
                 lead.lateral_speed < -9
@@ -2029,7 +2140,7 @@ def run_graphical(sim):
     )
 
     pygame.display.set_caption(
-        "RaceVision V2.3.1 | Stable Racing"
+        "RaceVision V2.4 | NASCAR Driver Edition"
     )
 
     clock = pygame.time.Clock()
@@ -2042,6 +2153,12 @@ def run_graphical(sim):
     small = pygame.font.SysFont(
         "arial",
         12,
+        bold=True
+    )
+
+    tiny = pygame.font.SysFont(
+        "arial",
+        11,
         bold=True
     )
 
@@ -2557,7 +2674,7 @@ def run_graphical(sim):
             )
 
             subtitle = font.render(
-                "AI RACING SIMULATION",
+                "NASCAR AI RACING SIMULATION",
                 True,
                 (89, 157, 119)
             )
@@ -2673,12 +2790,48 @@ def run_graphical(sim):
                 big
             )
 
+            # =================================================
+            # NASCAR LEADERBOARD HEADER
+            # ========================================================
+
             text(
-                "POS CAR LAP FUEL TIRES STATUS",
+                "POS",
                 969,
                 67,
                 MUTED,
-                small
+                tiny
+            )
+
+            text(
+                "DRIVER",
+                1001,
+                67,
+                MUTED,
+                tiny
+            )
+
+            text(
+                "LAP",
+                1149,
+                67,
+                MUTED,
+                tiny
+            )
+
+            text(
+                "FUEL",
+                1183,
+                67,
+                MUTED,
+                tiny
+            )
+
+            text(
+                "TIRE",
+                1226,
+                67,
+                MUTED,
+                tiny
             )
 
             # =================================================
@@ -2733,18 +2886,71 @@ def run_graphical(sim):
 
                     color = WHITE
 
+                y = 94 + i * 25
+
+                # Driver row
+
                 text(
-                    f"{i + 1:>2}  "
-                    f"#{car.number:<3} "
-                    f"{car.laps:>2}  "
-                    f"{car.fuel:>3.0f}%  "
-                    f"{car.tires:>3.0f}%  "
-                    f"{car_status}",
-                    970,
-                    94 + i * 25,
+                    f"{i + 1:>2}",
+                    969,
+                    y,
                     color,
-                    small
+                    tiny
                 )
+
+                # Number and compact surname
+
+                surname = car.name.split()[-1]
+
+                if car.number == 42:
+                    surname = "Nemechek"
+
+                text(
+                    f"#{car.number} {surname[:12]}",
+                    1001,
+                    y,
+                    color,
+                    tiny
+                )
+
+                text(
+                    f"{car.laps:>2}",
+                    1150,
+                    y,
+                    color,
+                    tiny
+                )
+
+                text(
+                    f"{car.fuel:>3.0f}%",
+                    1179,
+                    y,
+                    color,
+                    tiny
+                )
+
+                text(
+                    f"{car.tires:>3.0f}%",
+                    1222,
+                    y,
+                    color,
+                    tiny
+                )
+
+                # Selected row indicator
+
+                if car.number == sim.selected:
+
+                    pygame.draw.rect(
+                        screen,
+                        YELLOW,
+                        (
+                            960,
+                            y - 2,
+                            3,
+                            17
+                        )
+                    )
 
             # =================================================
             # SELECTED VEHICLE
@@ -2771,11 +2977,29 @@ def run_graphical(sim):
                 (1260, 420)
             )
 
+            # =================================================
+            # NASCAR DRIVER IDENTITY
+            # ========================================================
+
             text(
-                f"OBSERVER | CAR #{selected.number}",
+                f"#{selected.number} {selected.name}",
                 968,
-                437
+                432,
+                YELLOW,
+                font
             )
+
+            text(
+                selected.team[:37],
+                968,
+                454,
+                MUTED,
+                small
+            )
+
+            # =================================================
+            # RECOMMENDATION
+            # ========================================================
 
             rec_color = (
                 RED
@@ -2786,7 +3010,7 @@ def run_graphical(sim):
             text(
                 recommendation,
                 968,
-                467,
+                477,
                 rec_color,
                 big
             )
@@ -2794,8 +3018,9 @@ def run_graphical(sim):
             text(
                 explanation[:42],
                 968,
-                507,
-                MUTED
+                515,
+                MUTED,
+                small
             )
 
             # =================================================
