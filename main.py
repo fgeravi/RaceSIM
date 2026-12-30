@@ -1,6 +1,6 @@
 """
-RaceVision V2.4
-NASCAR Driver Edition
+RaceVision V2.7.2
+Dynamic Pit Merge Edition
 
 Features:
 - Real 2026 NASCAR Cup Series driver names and numbers
@@ -73,7 +73,109 @@ PIT_OFFSET = -105.0
 PIT_ENTRY = 0.35
 PIT_EXIT = 2.80
 
+PIT_SYSTEM_V27 = True
+MULTI_PIT_V271 = True
+
+# Five separated pit stalls.
+# Positions are angular coordinates.
+PIT_STALLS = (
+    0.88,
+    1.19,
+    1.50,
+    1.81,
+    2.12
+)
+
+# Begin preparing before fuel becomes critical.
+EARLY_PIT_FUEL = 68.0
+EARLY_PIT_TIRES = 70.0
+
+# Merge clearance corridor.
+MERGE_LOOK_BEHIND = 0.25
+
+# PIT_MERGE_V272
+# Use realistic gaps plus physical hitbox checks.
+PIT_MERGE_MIN_CLEARANCE = 0.12
+PIT_MERGE_REACTION_TIME = 0.65
+MERGE_LOOK_AHEAD = 0.18
+
+
+PIT_TRAVEL_SPEED = 0.23
+
+# Stop before the exit merging section.
+PIT_MERGE_GATE = PIT_EXIT - 0.35
+
+PIT_MERGE_BEHIND = 0.75
+PIT_MERGE_AHEAD = 0.35
+
+PIT_APPROACH_FUEL = 52.0
+PIT_APPROACH_TIRES = 55.0
+
+
 DEFAULT_LAPS = 12
+
+# ============================================================
+# PHYSICAL VEHICLE BOUNDARIES
+# ============================================================
+
+PHYSICAL_CAR_LENGTH = 34.0
+PHYSICAL_CAR_WIDTH = 18.0
+
+# Clearance is added to physical dimensions.
+CAR_SAFETY_MARGIN = 2.0
+
+# Oval track edges are at offsets -67 and +67.
+TRACK_INNER_WALL = -67.0
+TRACK_OUTER_WALL = 67.0
+
+# Space reserved between the vehicle center
+# and each track boundary.
+WALL_CLEARANCE = 13.0
+
+# Number of binary-search steps when a vehicle
+# must stop before another physical hitbox.
+COLLISION_SOLVER_STEPS = 14
+
+TRAFFIC_FLOW_V263 = True
+
+# A car moving extremely slowly for this long
+# will actively seek an available passing lane.
+STUCK_SPEED_THRESHOLD = 0.045
+STUCK_TIME_THRESHOLD = 1.5
+
+# Follow-distance parameters.
+FOLLOW_DESIRED_GAP = 0.13
+FOLLOW_RESPONSE = 1.7
+
+# Avoid changing lanes into nearby traffic.
+RECOVERY_AHEAD = 0.19
+RECOVERY_BEHIND = 0.15
+
+# ============================================================
+# STARTING COUNTDOWN
+# ============================================================
+
+START_COUNTDOWN_SECONDS = 3.0
+
+
+# NASCAR-style race start
+FORMATION_SPEED = 0.20
+
+# Grid begins behind start/finish.
+GRID_LEADER_GAP = 0.28
+GRID_ROW_SPACING = 0.23
+
+# Pace car ahead of first row.
+PACE_CAR_GAP = 0.19
+PACE_TRACK_OFFSET = -18.0
+
+# Pace car enters pits before green.
+PACE_ENTRY_BEFORE_LINE = 0.44
+PACE_GONE_BEFORE_LINE = 0.12
+
+# One formation lap before racing.
+GREEN_FLAG_PROGRESS = FINISH_ANGLE + TAU
+
 
 
 # ============================================================
@@ -488,7 +590,7 @@ class Car:
         return max(
             0,
             int(
-                (self.progress - FINISH_ANGLE + 1e-8)
+                (self.progress - GREEN_FLAG_PROGRESS + 1e-8)
                 / TAU
             )
         )
@@ -531,17 +633,21 @@ class Car:
 
         if self.pit_state == "exit":
 
+            if not getattr(
+                self,
+                "merge_approved",
+                False
+            ):
+                return PIT_OFFSET
+
             blend = ease(
-                (
-                    t - (PIT_EXIT - 0.35)
-                ) / 0.35
+                (t - PIT_MERGE_GATE)
+                / (PIT_EXIT - PIT_MERGE_GATE)
             )
 
             return (
                 PIT_OFFSET
-                + (
-                    LANES[0] - PIT_OFFSET
-                ) * blend
+                + (LANES[0] - PIT_OFFSET) * blend
             )
 
         return self.offset
@@ -718,6 +824,8 @@ class RaceSimulator:
         self.time = 0.0
         self.record_timer = 0.0
 
+        self.current_step_dt = 0.02
+
         self.caution_timer = 0.0
         self.transition = 0.0
 
@@ -726,6 +834,40 @@ class RaceSimulator:
         self.events = []
         self.results = []
         self.cars = []
+
+        self.phase = "GRID"
+
+        # Only one active pit-road reservation.
+        # This prevents overlapping pit stalls
+        # while we develop multi-car pit physics.
+
+        self.pit_owner = None
+
+        # Each stall can be reserved independently.
+        self.pit_stalls = {
+            index: None
+            for index in range(len(PIT_STALLS))
+        }
+
+        self.countdown_remaining = (
+            START_COUNTDOWN_SECONDS
+        )
+
+        # Fixed order during the formation lap.
+        self.grid_order = list(NUMBERS)
+
+        # Unnumbered pace car, separate from sim.cars.
+        self.pace_state = "LEADING"
+
+        self.pace_progress = (
+            FINISH_ANGLE
+            - GRID_LEADER_GAP
+            + PACE_CAR_GAP
+        )
+
+        self.pace_offset = PACE_TRACK_OFFSET
+
+        self.green_flag_time = None
 
         # ====================================================
         # CONTROLLED AUTOMATIC CRASHES
@@ -783,7 +925,18 @@ class RaceSimulator:
 
             driver = get_driver(number)
 
-            lane = i % 3
+            # Double-file starting grid.
+            # Two vehicles per row.
+            # Third lane remains available for racing.
+
+            lane = i % 2
+            row = i // 2
+
+            starting_progress = (
+                FINISH_ANGLE
+                - GRID_LEADER_GAP
+                - row * GRID_ROW_SPACING
+            )
 
             car = Car(
 
@@ -791,7 +944,7 @@ class RaceSimulator:
 
                 color=driver["color"],
 
-                progress=FINISH_ANGLE - i * 0.13,
+                progress=starting_progress,
 
                 lane=lane,
 
@@ -815,6 +968,11 @@ class RaceSimulator:
             car.lane_to = LANES[lane]
 
             car.pit_box = 1.10 + 0.06 * i
+
+            car.stuck_timer = 0.0
+
+            car.pit_slot = None
+            car.pit_pending = False
 
             self.cars.append(car)
 
@@ -874,7 +1032,161 @@ class RaceSimulator:
             ])
 
         self.log(
-            f"RACE {self.race_number} GREEN FLAG"
+            f"RACE {self.race_number} GRID READY"
+        )
+
+        self.log(
+            "DRIVERS PREPARE FOR FORMATION"
+        )
+
+
+
+    # ========================================================
+    # NASCAR STARTING COUNTDOWN
+    # ========================================================
+
+    def update_countdown(self, dt):
+
+        if self.phase != "GRID":
+            return
+
+        self.countdown_remaining = max(
+            0.0,
+            self.countdown_remaining - dt
+        )
+
+        # Cars and pace car remain stationary.
+        for car in self.cars:
+
+            car.speed = 0.0
+            car.lateral_speed = 0.0
+            car.action = "STARTING GRID"
+
+        if self.countdown_remaining <= 0.0:
+
+            self.phase = "FORMATION"
+
+            self.log("ROLL OUT - FORMATION LAP")
+
+            self.log("PACE CAR LEADS THE FIELD")
+
+    # ========================================================
+    # FORMATION LAP CONTROLLER
+    # ========================================================
+
+    def update_formation(self, dt):
+
+        if self.phase != "FORMATION":
+            return
+
+        # --------------------------------------------
+        # HOLD THE STARTING GRID
+        # --------------------------------------------
+
+        for car in self.cars:
+
+            car.speed = FORMATION_SPEED
+
+            car.progress += FORMATION_SPEED * dt
+
+            car.lateral_speed = 0.0
+
+            car.action = "FORMATION LAP"
+
+            # No racing decisions, incidents,
+            # pit stops, or lane changes.
+
+        # --------------------------------------------
+        # MOVE PACE CAR
+        # --------------------------------------------
+
+        if self.pace_state != "GONE":
+
+            self.pace_progress += FORMATION_SPEED * dt
+
+        entry_progress = (
+            GREEN_FLAG_PROGRESS
+            - PACE_ENTRY_BEFORE_LINE
+        )
+
+        gone_progress = (
+            GREEN_FLAG_PROGRESS
+            - PACE_GONE_BEFORE_LINE
+        )
+
+        # --------------------------------------------
+        # PACE CAR PIT ENTRY
+        # --------------------------------------------
+
+        if (
+            self.pace_state == "LEADING"
+            and self.pace_progress >= entry_progress
+        ):
+
+            self.pace_state = "PITTING"
+
+            self.log("PACE CAR ENTERS PIT ROAD")
+
+        if self.pace_state == "PITTING":
+
+            blend = ease(
+                (
+                    self.pace_progress - entry_progress
+                ) / (
+                    gone_progress - entry_progress
+                )
+            )
+
+            self.pace_offset = (
+                PACE_TRACK_OFFSET
+                + (
+                    PIT_OFFSET - PACE_TRACK_OFFSET
+                ) * blend
+            )
+
+            if self.pace_progress >= gone_progress:
+
+                self.pace_state = "GONE"
+
+                self.log("PACE CAR OFF TRACK")
+
+        # --------------------------------------------
+        # GREEN FLAG
+        # --------------------------------------------
+
+        leader_progress = max(
+            car.progress for car in self.cars
+        )
+
+        if leader_progress >= GREEN_FLAG_PROGRESS:
+
+            self.phase = "GREEN"
+
+            self.pace_state = "GONE"
+
+            self.green_flag_time = self.time
+
+            self.log("GREEN FLAG - RACING BEGINS")
+
+            for car in self.cars:
+
+                car.action = "GREEN FLAG"
+
+                car.decision_timer = 0.25
+
+                car.cooldown = 0.5
+
+                car.speed = FORMATION_SPEED
+
+    # ========================================================
+    # PACE CAR POSITION
+    # ========================================================
+
+    def pace_car_xy(self):
+
+        return pos(
+            self.pace_progress % TAU,
+            self.pace_offset
         )
 
     # ========================================================
@@ -1090,6 +1402,8 @@ class RaceSimulator:
             victim.retired = True
             victim.wreck_visible = True
 
+            self.release_pit_stall(victim)
+
             victim.crashed_at = self.time
 
             victim.wreck_clear_time = (
@@ -1130,13 +1444,15 @@ class RaceSimulator:
         if self.auto_crashes >= 2:
             return
 
-        leader = max(
-            (
-                car.progress
-                for car in self.cars
-                if not car.retired
-            ),
-            default=0
+        leader = (
+            max(
+                (
+                    car.progress
+                    for car in self.cars
+                    if not car.retired
+                ),
+                default=GREEN_FLAG_PROGRESS
+            ) - GREEN_FLAG_PROGRESS
         ) / TAU
 
         threshold = self.incident_laps[
@@ -1427,20 +1743,140 @@ class RaceSimulator:
                 else "OUTSIDE PASS"
             )
 
+
+    # ========================================================
+    # TRAFFIC RECOVERY / PASSING
+    # ========================================================
+
+    def recover_traffic(self, car, dt):
+
+        """
+        If a car remains slow behind traffic,
+        seek another lane.
+
+        Never force a lane change through another
+        vehicle. Existing collision detection
+        still checks the maneuver.
+        """
+
+        if (
+            car.retired
+            or car.finished
+            or car.pit_state != "track"
+        ):
+            car.stuck_timer = 0.0
+            return
+
+        if self.phase != "GREEN":
+            car.stuck_timer = 0.0
+            return
+
+        gap, lead = self.ahead(car)
+
+        blocked_by_traffic = (
+            lead is not None
+            and gap < 0.28
+            and car.speed < STUCK_SPEED_THRESHOLD
+        )
+
+        if blocked_by_traffic:
+
+            car.stuck_timer += dt
+
+        else:
+
+            car.stuck_timer = max(
+                0.0,
+                car.stuck_timer - dt * 2.0
+            )
+
+        if car.stuck_timer < STUCK_TIME_THRESHOLD:
+            return
+
+        if car.changing() or car.cooldown > 0:
+            return
+
+        candidates = []
+
+        for target_lane in (
+            car.lane - 1,
+            car.lane + 1
+        ):
+
+            if not 0 <= target_lane < len(LANES):
+                continue
+
+            if not self.lane_clear(
+                car,
+                target_lane,
+                ahead=RECOVERY_AHEAD,
+                behind=RECOVERY_BEHIND
+            ):
+                continue
+
+            # Give priority to the lane with
+            # the largest available forward gap.
+
+            nearest_gap = float("inf")
+
+            for other in self.cars:
+
+                if other is car:
+                    continue
+
+                if other.retired or other.finished:
+                    continue
+
+                if other.pit_state != "track":
+                    continue
+
+                if abs(
+                    other.visual_offset()
+                    - LANES[target_lane]
+                ) > 25:
+                    continue
+
+                difference = front_gap(
+                    car,
+                    other
+                )
+
+                if 0.001 < difference < nearest_gap:
+                    nearest_gap = difference
+
+            candidates.append(
+                (nearest_gap, target_lane)
+            )
+
+        if not candidates:
+
+            car.action = "WAITING FOR PASSING GAP"
+            return
+
+        candidates.sort(reverse=True)
+
+        target_lane = candidates[0][1]
+
+        if car.change_lane(target_lane):
+
+            car.action = "TRAFFIC RECOVERY PASS"
+
+            car.stuck_timer = 0.0
+
+            self.log(
+                f"#{car.number} SEEKS OPEN LANE"
+            )
+
     # ========================================================
     # PIT OPERATIONS
     # ========================================================
 
-    def update_pit(self, car, dt):
 
-        # ====================================================
-        # PIT SERVICE
-        # ====================================================
+    def update_pit(self, car, dt):
 
         if car.pit_state == "service":
 
             car.speed = 0.0
-
             car.action = "PIT SERVICE"
 
             car.pit_timer -= dt
@@ -1453,6 +1889,9 @@ class RaceSimulator:
                 car.pit_stops += 1
 
                 car.pit_state = "exit"
+                car.pit_timer = 0.0
+
+                car.merge_approved = False
 
                 self.log(
                     f"#{car.number} SERVICE COMPLETE"
@@ -1460,63 +1899,472 @@ class RaceSimulator:
 
             return
 
-        # ====================================================
-        # PIT ENTRY / EXIT
-        # ====================================================
-
-        car.speed = 0.14
-
-        car.progress += car.speed * dt
-
         if car.pit_state == "entry":
 
             car.action = "PIT ENTRY"
+            car.speed = PIT_TRAVEL_SPEED
 
-            if car.theta >= car.pit_box:
+            base = math.floor(
+                car.progress / TAU
+            ) * TAU
 
-                car.progress = (
-                    math.floor(
-                        car.progress / TAU
-                    ) * TAU
-                    + car.pit_box
-                )
+            destination = base + car.pit_box
 
+            car.progress = min(
+                destination,
+                car.progress + car.speed * dt
+            )
+
+            if car.progress >= destination - 1e-8:
+
+                car.progress = destination
                 car.pit_state = "service"
 
                 car.pit_timer = random.uniform(
-                    3,
-                    5
+                    3.0,
+                    5.0
                 )
 
                 car.speed = 0.0
+                car.action = "PIT SERVICE"
 
-        elif car.pit_state == "exit":
+                self.log(
+                    f"#{car.number} PIT SERVICE"
+                )
 
-            car.action = "PIT EXIT"
+            return
 
-            if car.theta >= PIT_EXIT:
+        if car.pit_state == "exit":
+
+            base = math.floor(
+                car.progress / TAU
+            ) * TAU
+
+            gate = base + PIT_MERGE_GATE
+
+            car.speed = PIT_TRAVEL_SPEED
+
+            if not getattr(
+                car,
+                "merge_approved",
+                False
+            ):
+
+                if car.progress < gate:
+
+                    car.progress = min(
+                        gate,
+                        car.progress + car.speed * dt
+                    )
+
+                    car.action = "PIT EXIT"
+                    return
+
+                car.progress = gate
+
+                if not self.pit_merge_clear(car):
+
+                    car.speed = 0.0
+                    car.action = "WAITING TO REJOIN"
+
+                    return
+
+                car.merge_approved = True
+
+                self.log(
+                    f"#{car.number} MERGE APPROVED"
+                )
+
+            car.action = "PIT MERGING"
+
+            car.progress = min(
+                base + PIT_EXIT,
+                car.progress + car.speed * dt
+            )
+
+            if car.progress >= base + PIT_EXIT - 1e-8:
 
                 car.pit_state = "track"
 
                 car.lane = 0
-
                 car.offset = LANES[0]
 
                 car.lane_from = LANES[0]
                 car.lane_to = LANES[0]
-
                 car.lane_t = 1.0
-                car.lateral_speed = 0.0
 
-                car.cooldown = 2.0
+                car.lateral_speed = 0.0
+                car.cooldown = 1.5
+
+                car.merge_approved = False
+
+                self.release_pit_stall(car)
 
                 self.log(
-                    f"#{car.number} REJOINS"
+                    f"#{car.number} REJOINS TRACK"
                 )
 
     # ========================================================
     # UPDATE INDIVIDUAL CAR
     # ========================================================
+
+
+
+    def pit_merge_clear(self, car):
+
+        """
+        V2.7.2 — Dynamic pit-merge clearance.
+
+        Allow cars to merge into moderately sized
+        openings while preventing physical overlap.
+
+        Checks:
+        - Space ahead
+        - Approaching traffic
+        - Vehicle speed
+        - Physical vehicle hitboxes
+        - Other pit-exit vehicles
+        """
+
+        # --------------------------------------------
+        # CHECK OTHER ACTIVE PIT MERGES
+        # --------------------------------------------
+
+        for other in self.cars:
+
+            if other is car:
+                continue
+
+            if other.finished:
+                continue
+
+            if other.retired and not other.wreck_visible:
+                continue
+
+            if (
+                other.pit_state == "exit"
+                and getattr(
+                    other,
+                    "merge_approved",
+                    False
+                )
+            ):
+                return False
+
+        # --------------------------------------------
+        # CHECK TARGET TRACK POSITION
+        # --------------------------------------------
+
+        merge_progress = (
+            math.floor(car.progress / TAU) * TAU
+            + PIT_EXIT
+        )
+
+        if not self.position_clear(
+            car,
+            merge_progress,
+            LANES[0]
+        ):
+            return False
+
+        # --------------------------------------------
+        # CHECK RACING TRAFFIC
+        # --------------------------------------------
+
+        for other in self.cars:
+
+            if other is car:
+                continue
+
+            if other.finished or other.retired:
+                continue
+
+            if other.pit_state != "track":
+                continue
+
+            occupies_inside = (
+                other.visual_offset() < -15.0
+                or (
+                    other.changing()
+                    and other.lane_to <= LANES[0]
+                )
+            )
+
+            if not occupies_inside:
+                continue
+
+            # Signed position of traffic relative
+            # to the location where the merging car
+            # will enter the racing lane.
+
+            gap = (
+                other.progress
+                - merge_progress
+                + math.pi
+            ) % TAU - math.pi
+
+            # ----------------------------------------
+            # SPACE AHEAD
+            # ----------------------------------------
+
+            if (
+                0.0 <= gap
+                < MERGE_LOOK_AHEAD
+            ):
+                return False
+
+            # ----------------------------------------
+            # APPROACHING TRAFFIC BEHIND
+            # ----------------------------------------
+
+            if gap < 0.0:
+
+                # Faster approaching cars require
+                # more room, but not huge gaps.
+
+                closing_speed = max(
+                    0.0,
+                    other.speed - PIT_TRAVEL_SPEED
+                )
+
+                needed = (
+                    PIT_MERGE_MIN_CLEARANCE
+                    + closing_speed
+                    * PIT_MERGE_REACTION_TIME
+                )
+
+                needed = clamp(
+                    needed,
+                    0.12,
+                    MERGE_LOOK_BEHIND
+                )
+
+                if abs(gap) < needed:
+                    return False
+
+        return True
+
+
+    def prepare_for_pit(self, car):
+
+        if car.pit_state != "track":
+            return
+
+        if car.retired or car.finished:
+            return
+
+        if car.lane == 0:
+            return
+
+        if car.changing() or car.cooldown > 0:
+            return
+
+        finish = (
+            GREEN_FLAG_PROGRESS
+            + self.lap_limit * TAU
+        )
+
+        remaining = max(
+            0.0,
+            finish - car.progress
+        )
+
+        # Avoid preparing to pit when the
+        # remaining fuel and tires are enough
+        # to complete the race.
+
+        fuel_needed = 2.9 * remaining + 4.0
+        tires_needed = 2.0 * remaining + 4.0
+
+        approaching = (
+            (
+                car.fuel < PIT_APPROACH_FUEL
+                and car.fuel < fuel_needed
+            )
+            or (
+                car.tires < PIT_APPROACH_TIRES
+                and car.tires < tires_needed
+            )
+        )
+
+        if not approaching:
+            return
+
+        target = car.lane - 1
+
+        if self.lane_clear(
+            car,
+            target,
+            ahead=0.24,
+            behind=0.20
+        ):
+
+            if car.change_lane(target):
+
+                car.action = "PREPARING TO PIT"
+
+
+
+    # ========================================================
+    # PIT STALL MANAGEMENT
+    # ========================================================
+
+    def available_pit_stall(self):
+
+        # Prefer the furthest stall first.
+        # Subsequent cars can stop behind it.
+
+        for index in reversed(range(len(PIT_STALLS))):
+
+            if self.pit_stalls[index] is None:
+                return index
+
+        return None
+
+    def release_pit_stall(self, car):
+
+        slot = car.pit_slot
+
+        if slot is not None:
+
+            if self.pit_stalls.get(slot) == car.number:
+                self.pit_stalls[slot] = None
+
+        car.pit_slot = None
+
+    def pit_needed(self, car):
+
+        finish = (
+            GREEN_FLAG_PROGRESS
+            + self.lap_limit * TAU
+        )
+
+        remaining = max(
+            0.0,
+            finish - car.progress
+        )
+
+        fuel_needed = (
+            2.9 * remaining + 6.0
+        )
+
+        tires_needed = (
+            2.0 * remaining + 5.0
+        )
+
+        # A short race shouldn't require
+        # unnecessary stops.
+
+        requires_fuel = (
+            car.fuel < fuel_needed
+            and car.fuel < EARLY_PIT_FUEL
+        )
+
+        requires_tires = (
+            car.tires < tires_needed
+            and car.tires < EARLY_PIT_TIRES
+        )
+
+        return requires_fuel or requires_tires
+
+    def pit_merge_clear(self, car):
+
+        # A car cannot begin merging if
+        # racing traffic occupies the corridor.
+
+        for other in self.cars:
+
+            if other is car:
+                continue
+
+            if other.finished:
+                continue
+
+            if (
+                other.retired
+                and not other.wreck_visible
+            ):
+                continue
+
+            # Do not let two cars merge together.
+
+            if other.pit_state != "track":
+
+                if (
+                    other.pit_state == "exit"
+                    and getattr(
+                        other,
+                        "merge_approved",
+                        False
+                    )
+                ):
+                    return False
+
+                continue
+
+            inside = (
+                other.visual_offset() < -15
+                or (
+                    other.changing()
+                    and other.lane_to <= LANES[0]
+                )
+            )
+
+            if not inside:
+                continue
+
+            # Evaluate around the entire
+            # pit-exit merge section.
+
+            relative = (
+                other.progress
+                - car.progress
+                + math.pi
+            ) % TAU - math.pi
+
+            if (
+                -MERGE_LOOK_BEHIND
+                <= relative
+                <= MERGE_LOOK_AHEAD
+            ):
+                return False
+
+        return True
+
+    def prepare_for_pit(self, car):
+
+        if car.pit_state != "track":
+            return
+
+        if car.retired or car.finished:
+            return
+
+        if not self.pit_needed(car):
+            car.pit_pending = False
+            return
+
+        car.pit_pending = True
+
+        if car.lane == 0 and not car.changing():
+            return
+
+        if car.changing() or car.cooldown > 0:
+            return
+
+        target = car.lane - 1
+
+        if target < 0:
+            return
+
+        if self.lane_clear(
+            car,
+            target,
+            ahead=0.22,
+            behind=0.18
+        ):
+
+            if car.change_lane(target):
+                car.action = "PREPARING TO PIT"
 
     def update_car(self, car, dt):
 
@@ -1531,6 +2379,34 @@ class RaceSimulator:
         car.decision_timer -= dt
 
         previous_progress = car.progress
+
+        previous_offset = car.visual_offset()
+
+        previous_lane_t = car.lane_t
+
+        # Preserve state so blocked pit movement
+        # can be rolled back consistently.
+
+        car._motion_snapshot = {
+            "progress": car.progress,
+            "offset": car.offset,
+            "lane": car.lane,
+            "lane_from": car.lane_from,
+            "lane_to": car.lane_to,
+            "lane_t": car.lane_t,
+            "lateral_speed": car.lateral_speed,
+            "pit_state": car.pit_state,
+            "pit_timer": car.pit_timer,
+            "pit_stops": car.pit_stops,
+            "pit_origin": car.pit_origin,
+            "merge_approved": getattr(
+                car, "merge_approved", False
+            ),
+            "pit_slot": car.pit_slot,
+            "pit_pending": car.pit_pending,
+            "fuel": car.fuel,
+            "tires": car.tires
+        }
 
         # ====================================================
         # PIT LANE
@@ -1562,9 +2438,15 @@ class RaceSimulator:
 
             if car.decision_timer <= 0:
 
-                self.choose_action(car)
+                self.prepare_for_pit(car)
 
-                car.decision_timer = 0.7
+                if (
+                    not car.changing()
+                    and not car.pit_pending
+                ):
+                    self.choose_action(car)
+
+                car.decision_timer = 0.4
 
             # =================================================
             # TIRE CONDITION
@@ -1607,17 +2489,21 @@ class RaceSimulator:
                 and gap < 0.19
             ):
 
+                # Match the leading car's speed
+                # while maintaining a useful gap.
+                #
+                # Physical collision detection remains
+                # responsible for final separation.
+
+                following_target = (
+                    lead.speed
+                    + FOLLOW_RESPONSE
+                    * (gap - FOLLOW_DESIRED_GAP)
+                )
+
                 target = min(
-
                     target,
-
-                    max(
-
-                        0.0,
-
-                        lead.speed
-                        + 1.4 * (gap - 0.075)
-                    )
+                    max(0.0, following_target)
                 )
 
             # =================================================
@@ -1696,21 +2582,29 @@ class RaceSimulator:
 
             if car.fuel <= 0:
 
+                # A depleted car continues at a
+                # reduced limp-home speed so it
+                # can eventually reach pit entry.
+                #
+                # This is a simplified game mechanic,
+                # not a realistic empty-tank model.
+
                 car.speed = min(
                     car.speed,
-                    0.045
+                    0.12
                 )
 
-                car.action = "FUEL SAVE"
+                car.action = "LOW FUEL"
 
             # =================================================
             # PIT STRATEGY
             # ====================================================
 
-            needs_pit = (
-                car.fuel < 33
-                or car.tires < 44
-            )
+            # V2.7.1 predictive pit strategy.
+            # Prepare early enough to reach the
+            # inside lane and reserve a stall.
+
+            needs_pit = self.pit_needed(car)
 
             if needs_pit:
 
@@ -1729,33 +2623,65 @@ class RaceSimulator:
                     previous_progress
                     < threshold
                     <= car.progress
+                    and car.lane == 0
+                    and not car.changing()
                 ):
 
-                    car.pit_origin = car.offset
+                    slot = self.available_pit_stall()
 
-                    car.pit_state = "entry"
+                    if slot is not None:
 
-                    car.lane_t = 1.0
+                        self.pit_stalls[slot] = car.number
 
-                    car.action = "PIT ENTRY"
+                        car.pit_slot = slot
+                        car.pit_box = PIT_STALLS[slot]
 
-                    self.log(
-                        f"#{car.number} ENTERS PITS"
-                    )
+                        car.pit_origin = car.offset
+                        car.pit_state = "entry"
+
+                        car.lane_t = 1.0
+
+                        car.pit_pending = False
+
+                        car.action = "PIT ENTRY"
+
+                        self.log(
+                            f"#{car.number} ENTERS PITS "
+                            f"STALL {slot + 1}"
+                        )
+
+        # ====================================================
+        # PHYSICAL COLLISION PREVENTION
+        # ====================================================
+
+        if car.pit_state != "service":
+
+            self.resolve_vehicle_motion(
+                car,
+                previous_progress,
+                previous_offset,
+                previous_lane_t
+            )
+
+        # Reassess traffic after the physical solver
+        # has determined the car's actual speed.
+        self.recover_traffic(car, dt)
 
         # ====================================================
         # FINISH LINE
         # ====================================================
 
         if (
-            car.progress >= FINISH_ANGLE + self.lap_limit * TAU
+            car.progress >= GREEN_FLAG_PROGRESS + self.lap_limit * TAU
         ):
 
             car.progress = (
-                FINISH_ANGLE + self.lap_limit * TAU
+                GREEN_FLAG_PROGRESS + self.lap_limit * TAU
             )
 
             car.finished = True
+
+            self.release_pit_stall(car)
 
             car.finish_position = (
                 len(self.results) + 1
@@ -1769,6 +2695,423 @@ class RaceSimulator:
                 f"P{car.finish_position} "
                 f"#{car.number} FINISHED"
             )
+
+
+    # ========================================================
+    # PHYSICAL COLLISION SYSTEM
+    # ========================================================
+
+    def vehicle_corners(
+        self,
+        car,
+        progress=None,
+        offset=None
+    ):
+
+        """
+        Return four corners of a vehicle's
+        oriented collision rectangle.
+
+        The rectangle follows the oval tangent,
+        rather than remaining axis-aligned.
+
+        This allows side-by-side racing.
+        """
+
+        if progress is None:
+            progress = car.progress
+
+        if offset is None:
+            offset = car.visual_offset()
+
+        theta = progress % TAU
+
+        x, y = pos(theta, offset)
+
+        # Tangent direction.
+        dx = -(A + offset) * math.sin(theta)
+        dy = -(B + offset) * math.cos(theta)
+
+        magnitude = max(
+            1e-9,
+            math.hypot(dx, dy)
+        )
+
+        forward_x = dx / magnitude
+        forward_y = dy / magnitude
+
+        side_x = -forward_y
+        side_y = forward_x
+
+        half_length = (
+            PHYSICAL_CAR_LENGTH
+            + CAR_SAFETY_MARGIN
+        ) / 2.0
+
+        half_width = (
+            PHYSICAL_CAR_WIDTH
+            + CAR_SAFETY_MARGIN
+        ) / 2.0
+
+        corners = []
+
+        for front, side in (
+            (1, 1),
+            (1, -1),
+            (-1, -1),
+            (-1, 1)
+        ):
+
+            corners.append(
+                (
+                    x
+                    + front * half_length * forward_x
+                    + side * half_width * side_x,
+
+                    y
+                    + front * half_length * forward_y
+                    + side * half_width * side_y
+                )
+            )
+
+        return corners
+
+    # ========================================================
+    # SAT RECTANGLE INTERSECTION
+    # ========================================================
+
+    @staticmethod
+    def rectangles_overlap(corners_a, corners_b):
+
+        """
+        Separating Axis Theorem.
+
+        Two convex rectangles do not overlap
+        if at least one edge-normal axis
+        separates their projected intervals.
+        """
+
+        for polygon in (
+            corners_a,
+            corners_b
+        ):
+
+            for i in range(4):
+
+                x1, y1 = polygon[i]
+
+                x2, y2 = polygon[
+                    (i + 1) % 4
+                ]
+
+                edge_x = x2 - x1
+                edge_y = y2 - y1
+
+                axis_x = -edge_y
+                axis_y = edge_x
+
+                length = math.hypot(
+                    axis_x,
+                    axis_y
+                )
+
+                if length < 1e-9:
+                    continue
+
+                axis_x /= length
+                axis_y /= length
+
+                projection_a = [
+                    x * axis_x + y * axis_y
+                    for x, y in corners_a
+                ]
+
+                projection_b = [
+                    x * axis_x + y * axis_y
+                    for x, y in corners_b
+                ]
+
+                if (
+                    max(projection_a)
+                    <= min(projection_b)
+                    or max(projection_b)
+                    <= min(projection_a)
+                ):
+
+                    return False
+
+        return True
+
+    # ========================================================
+    # TRACK-WALL LIMITS
+    # ========================================================
+
+    def within_track_walls(self, car, offset):
+
+        # Pit-road vehicles are allowed beyond
+        # the inner racing wall.
+
+        if car.pit_state != "track":
+            return True
+
+        lower = (
+            TRACK_INNER_WALL
+            + WALL_CLEARANCE
+        )
+
+        upper = (
+            TRACK_OUTER_WALL
+            - WALL_CLEARANCE
+        )
+
+        return lower <= offset <= upper
+
+    # ========================================================
+    # CHECK WHETHER VEHICLE CAN OCCUPY A POSITION
+    # ========================================================
+
+    def position_clear(
+        self,
+        car,
+        progress,
+        offset
+    ):
+
+        if not self.within_track_walls(
+            car,
+            offset
+        ):
+
+            return False
+
+        proposed = self.vehicle_corners(
+            car,
+            progress,
+            offset
+        )
+
+        proposed_x, proposed_y = pos(
+            progress % TAU,
+            offset
+        )
+
+        for other in self.cars:
+
+            if other is car:
+                continue
+
+            # Finished cars are removed from the
+            # collision field.
+
+            if other.finished:
+                continue
+
+            # Cleared wrecks no longer obstruct
+            # the racing surface.
+
+            if (
+                other.retired
+                and not other.wreck_visible
+            ):
+                continue
+
+            other_x, other_y = other.xy()
+
+            # Broad-phase rejection.
+            # Avoid unnecessary SAT calculations.
+
+            if (
+                math.hypot(
+                    proposed_x - other_x,
+                    proposed_y - other_y
+                ) > 60.0
+            ):
+
+                continue
+
+            other_corners = self.vehicle_corners(
+                other
+            )
+
+            if self.rectangles_overlap(
+                proposed,
+                other_corners
+            ):
+
+                return False
+
+        return True
+
+
+    # ========================================================
+    # PREVENT PHYSICAL INTERSECTION
+    # ========================================================
+
+    def resolve_vehicle_motion(
+        self,
+        car,
+        previous_progress,
+        previous_offset,
+        previous_lane_t
+    ):
+
+        """
+        Resolve blocked movement without corrupting
+        pit-road or lane-change state.
+
+        Strategy:
+        1. Accept the intended position when clear.
+        2. Roll back the complete movement state.
+        3. Attempt a partial forward move.
+        4. Stop at the nearest safe position.
+        5. Keep lateral movement consistent.
+
+        Pit-road and racing-lane movement both use
+        the vehicle's actual visual offset.
+        """
+
+        if car.retired or car.finished:
+            return
+
+        proposed_progress = car.progress
+        proposed_offset = car.visual_offset()
+
+        # ----------------------------------------------------
+        # ACCEPT SAFE MOVEMENT
+        # ----------------------------------------------------
+
+        if self.position_clear(
+            car,
+            proposed_progress,
+            proposed_offset
+        ):
+            return
+
+        snapshot = car._motion_snapshot
+
+        # ----------------------------------------------------
+        # RESTORE COMPLETE PREVIOUS STATE
+        # ----------------------------------------------------
+
+        for field, value in snapshot.items():
+            setattr(car, field, value)
+
+        # ----------------------------------------------------
+        # FIND A SAFE FORWARD POSITION
+        # ----------------------------------------------------
+
+        start = snapshot["progress"]
+        end = proposed_progress
+
+        # If a state transition attempted to move
+        # backward, do not run a forward search.
+
+        end = max(start, end)
+
+        # The previous position should already be
+        # valid. If it is not, freezing would not
+        # fix the underlying intersection.
+
+        old_offset = car.visual_offset()
+
+        if not self.position_clear(
+            car,
+            start,
+            old_offset
+        ):
+
+            car.speed = 0.0
+            car.lateral_speed = 0.0
+            car.action = "TRAFFIC - BLOCKED"
+            return
+
+        # ----------------------------------------------------
+        # BINARY SEARCH ALONG ORIGINAL PATH
+        # ----------------------------------------------------
+
+        low = start
+        high = end
+
+        for _ in range(COLLISION_SOLVER_STEPS):
+
+            midpoint = (low + high) / 2.0
+
+            # Important:
+            #
+            # During pit entry and exit,
+            # visual_offset() depends on progress.
+            #
+            # We must calculate the offset at
+            # each candidate position.
+
+            car.progress = midpoint
+
+            candidate_offset = car.visual_offset()
+
+            if self.position_clear(
+                car,
+                midpoint,
+                candidate_offset
+            ):
+
+                low = midpoint
+
+            else:
+
+                high = midpoint
+
+        car.progress = low
+
+        car.lateral_speed = 0.0
+
+        # ----------------------------------------------------
+        # ACTUAL MOVEMENT SPEED
+        # ----------------------------------------------------
+
+        if self.current_step_dt > 0:
+
+            car.speed = max(
+                0.0,
+                (car.progress - start)
+                / self.current_step_dt
+            )
+
+        else:
+
+            car.speed = 0.0
+
+        # ----------------------------------------------------
+        # RESUME LANE-CHANGE SAFELY
+        # ----------------------------------------------------
+
+        if car.pit_state == "track":
+
+            # A failed lateral transition cannot
+            # simply keep its old animation timer.
+
+            # If we were changing lanes, return
+            # toward the nearest established lane.
+
+            if car.changing():
+
+                # Keep the existing transition
+                # paused at its last safe position.
+                #
+                # Do not repeatedly start a new
+                # transition toward the nearest lane.
+
+                car.lateral_speed = 0.0
+
+                car.cooldown = max(
+                    car.cooldown,
+                    0.15
+                )
+
+            car.action = "TRAFFIC - YIELDING"
+
+        else:
+
+            car.action = "PIT TRAFFIC - YIELDING"
 
     # ========================================================
     # COLLISION DETECTION
@@ -1936,6 +3279,43 @@ class RaceSimulator:
 
             self.time += step
 
+            self.current_step_dt = step
+
+            # --------------------------------------------
+            # STATIONARY STARTING GRID
+            # --------------------------------------------
+
+            if self.phase == "GRID":
+
+                self.update_countdown(step)
+
+                self.record_timer += step
+
+                if self.record_timer >= 0.2:
+
+                    self.record_timer -= 0.2
+
+                    self.record_telemetry()
+
+                continue
+
+            if self.phase == "FORMATION":
+
+                self.update_formation(step)
+
+                self.record_timer += step
+
+                if self.record_timer >= 0.2:
+
+                    self.record_timer -= 0.2
+
+                    self.record_telemetry()
+
+                # Do not run racing logic
+                # during the formation lap.
+
+                continue
+
             self.caution_timer = max(
                 0.0,
                 self.caution_timer - step
@@ -1945,7 +3325,17 @@ class RaceSimulator:
 
             self.spawn_auto_incident()
 
-            for car in self.cars:
+            # Move leading vehicles first so
+            # following vehicles can use the space
+            # opened ahead of them.
+
+            ordered_cars = sorted(
+                self.cars,
+                key=lambda car: car.progress,
+                reverse=True
+            )
+
+            for car in ordered_cars:
 
                 self.update_car(
                     car,
@@ -1994,6 +3384,20 @@ class RaceSimulator:
     # ========================================================
 
     def recommendation(self, car):
+
+        if self.phase == "GRID":
+
+            return (
+                "STARTING GRID",
+                "Waiting for formation countdown"
+            )
+
+        if self.phase == "FORMATION":
+
+            return (
+                "HOLD POSITION",
+                "Follow pace car - formation lap"
+            )
 
         if car.retired:
 
@@ -2140,7 +3544,7 @@ def run_graphical(sim):
     )
 
     pygame.display.set_caption(
-        "RaceVision V2.4 | NASCAR Driver Edition"
+        "RaceVision V2.7.2 | Dynamic Pit Merge"
     )
 
     clock = pygame.time.Clock()
@@ -2207,6 +3611,13 @@ def run_graphical(sim):
     # ========================================================
 
     def draw_car(car):
+
+        # Finished vehicles leave the racing
+        # surface so they cannot visually overlap
+        # cars still completing their race.
+
+        if car.finished:
+            return
 
         if (
             car.retired
@@ -2417,6 +3828,125 @@ def run_graphical(sim):
                 small
             )
 
+
+    # ========================================================
+    # DRAW UNNUMBERED PACE CAR
+    # ========================================================
+
+    def draw_pace_car():
+
+        if sim.pace_state == "GONE":
+            return
+
+        x, y = sim.pace_car_xy()
+
+        theta = sim.pace_progress % TAU
+
+        offset = sim.pace_offset
+
+        dx = -(A + offset) * math.sin(theta)
+        dy = -(B + offset) * math.cos(theta)
+
+        norm = max(1.0, math.hypot(dx, dy))
+
+        fx = dx / norm
+        fy = dy / norm
+
+        sx = -fy
+        sy = fx
+
+        def point(front, side):
+
+            return (
+                round(x + front * fx + side * sx),
+                round(y + front * fy + side * sy)
+            )
+
+        # Tires
+        for front in (-9, 9):
+
+            for side in (-8, 8):
+
+                pygame.draw.circle(
+                    screen,
+                    (8, 10, 13),
+                    point(front, side),
+                    4
+                )
+
+        # White pace car body
+        body = [
+            point(17, 0),
+            point(13, -7),
+            point(-12, -7),
+            point(-17, -4),
+            point(-17, 4),
+            point(-12, 7),
+            point(13, 7)
+        ]
+
+        pygame.draw.polygon(
+            screen,
+            (235, 238, 241),
+            body
+        )
+
+        pygame.draw.polygon(
+            screen,
+            (30, 38, 45),
+            body,
+            2
+        )
+
+        # Windshield
+        pygame.draw.polygon(
+            screen,
+            (52, 82, 101),
+            [
+                point(5, -5),
+                point(5, 5),
+                point(-1, 5),
+                point(-1, -5)
+            ]
+        )
+
+        # Flashing amber lights
+        flashing = int(sim.time * 5) % 2 == 0
+
+        light_color = (
+            (255, 185, 30)
+            if flashing
+            else (105, 76, 20)
+        )
+
+        pygame.draw.circle(
+            screen,
+            light_color,
+            point(0, -4),
+            3
+        )
+
+        pygame.draw.circle(
+            screen,
+            light_color,
+            point(0, 4),
+            3
+        )
+
+        # No NASCAR number.
+        label = small.render(
+            "PACE",
+            True,
+            WHITE
+        )
+
+        screen.blit(
+            label,
+            label.get_rect(
+                center=(round(x), round(y - 25))
+            )
+        )
+
     # ========================================================
     # MAIN LOOP
     # ========================================================
@@ -2481,7 +4011,8 @@ def run_graphical(sim):
                         )
 
                         if (
-                            not selected.retired
+                            sim.phase == "GREEN"
+                            and not selected.retired
                             and not selected.finished
                             and selected.pit_state == "track"
                         ):
@@ -2697,6 +4228,8 @@ def run_graphical(sim):
 
                 draw_car(car)
 
+            draw_pace_car()
+
             # =================================================
             # HEADER
             # ========================================================
@@ -2721,6 +4254,14 @@ def run_graphical(sim):
 
                 status = "PAUSED"
 
+            elif sim.phase == "GRID":
+
+                status = "COUNTDOWN"
+
+            elif sim.phase == "FORMATION":
+
+                status = "FORMATION"
+
             elif sim.caution_timer > 0:
 
                 status = "CAUTION"
@@ -2737,6 +4278,47 @@ def run_graphical(sim):
                 86,
                 MUTED
             )
+
+            # =================================================
+            # STARTING COUNTDOWN
+            # ========================================================
+
+            if sim.phase == "GRID":
+
+                countdown_number = max(
+                    1,
+                    math.ceil(
+                        sim.countdown_remaining
+                    )
+                )
+
+                text(
+                    f"FORMATION STARTS IN {countdown_number}",
+                    300,
+                    40,
+                    YELLOW,
+                    big
+                )
+
+            # =================================================
+            # FORMATION BANNER
+            # ========================================================
+
+            if sim.phase == "FORMATION":
+
+                banner = (
+                    "FORMATION LAP - FOLLOW PACE CAR"
+                    if sim.pace_state == "LEADING"
+                    else "PACE CAR OFF - PREPARE FOR GREEN"
+                )
+
+                text(
+                    banner,
+                    265,
+                    40,
+                    YELLOW,
+                    big
+                )
 
             # =================================================
             # CAUTION BANNER
@@ -2841,15 +4423,13 @@ def run_graphical(sim):
             board = sorted(
                 sim.cars,
                 key=lambda car: (
-
                     0 if car.retired else 1,
 
                     (
-                        FINISH_ANGLE + sim.lap_limit * TAU
-
+                        GREEN_FLAG_PROGRESS
+                        + sim.lap_limit * TAU
                         + (
-                            len(sim.cars)
-                            - car.finish_position
+                            len(sim.cars) - car.finish_position
                         ) * 0.01
 
                         if car.finished
@@ -2859,6 +4439,21 @@ def run_graphical(sim):
                 ),
                 reverse=True
             )
+
+            if sim.phase in (
+                "GRID",
+                "FORMATION"
+            ):
+
+                board = sorted(
+                    sim.cars,
+                    key=lambda car: (
+                        sim.grid_order.index(car.number)
+                    )
+                )
+
+            # Original leaderboard logic removed below.
+            # =================================================
 
             for i, car in enumerate(board):
 
